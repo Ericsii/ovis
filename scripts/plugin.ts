@@ -45,8 +45,7 @@ import type { RemoteAccess } from "../shared/protocol.ts";
 import { canServe, FALLBACK_PORTS, freePort, originOf, savedPort, settledPort } from "./plugin-port.ts";
 import type { OwnJoin, WaitingDevice } from "./plugin-link.ts";
 import { activePluginScript, releaseCheckout } from "./plugin-runtime.ts";
-import { isBareTui, runBareTui, runTui } from "./plugin-tui.ts";
-import { parseCommand, shortAccount, unknownCommand, type CliContext } from "./plugin-cli.ts";
+import { parseCommand, shortAccount, unknownCommand } from "./plugin-cli.ts";
 import { discardTyped } from "./libc.ts";
 import { desktopCommandRecord, ENV_FILES, LEGACY_PLUGIN_ID, ownDir, PLUGIN_ID, pluginConfigDir, readEnvFile } from "./plugin-settings.ts";
 import { accountServiceOrigin, DEFAULT_ACCOUNT_SERVICE } from "../server/static.ts";
@@ -54,21 +53,11 @@ import { herdrStateDir } from "./plugin-state.ts";
 import { HTTPS_PORT_VARIABLE, HTTPS_PORTS, httpsPorts, parseTailscale, parseTailscaleIp, parseTailscaleOwner, readTailscale, tailscaleBinary } from "../server/tailscale.ts";
 import { descendantProcesses, terminateWindowsTree, windowsArgv, windowsProcessTable } from "../server/windows-processes.ts";
 
-// `ovis tui` comes first: the screen needs nothing of this install's state, so it starts before the work below reads the
-// state dirs or copies an old install's settings (adoptLegacyConfig).
+// Agent and browser helpers start before the work below reads state dirs or copies an old install's settings.
 const words = process.argv.slice(2);
-const early = parseCommand(words, { account: false, tui: true });
-if (early.kind === "help" && (words[0] === "tui" || words[1] === "tui")) {
-  process.stdout.write(early.text);
-  process.exit(0);
-}
+const early = parseCommand(words);
 if (early.kind === "run" && early.command === "agent") process.exit(await (await import("./plugin-agent.ts")).runAgent(early.args));
 if (early.kind === "run" && early.command === "browser") process.exit(await (await import("./plugin-browser.ts")).runBrowser(early.args));
-if (early.kind === "run" && early.command === "tui") process.exit(await runTui(early.args));
-if (import.meta.main || COMPILED) {
-  const opened = await runBareTui(words);
-  if (opened !== null) process.exit(opened);
-}
 
 let desktopPort: number | null = null;
 let desktopListenerIsCurrent: (() => Promise<boolean>) | undefined;
@@ -1621,23 +1610,10 @@ async function status(args: readonly string[] = []): Promise<number> {
   return 0;
 }
 
-/**
- * The release flag, read as shared/account-devices-api.ts accountOpensAll() reads it: this script loads in a checkout
- * whose packages are not installed, so it imports nothing the contract module pulls in.
- */
-// Like the server, require an explicit opt-out: a padded or otherwise mistyped value must not disable Step 2.
-const accountOpensAll = (): boolean => env["OVIS_ACCOUNT_OPENS_ALL"] !== "0";
-
-/** `ovis recover` (scripts/plugin-recover.ts), over the server's recovery socket in this PC's state folder. */
-async function recover(args: readonly string[]): Promise<number> {
-  const { runRecover } = await import("./plugin-recover.ts");
-  return await withRecoveryIo((io) => runRecover(args, io));
-}
-
-/** `ovis logout` (scripts/plugin-recover.ts runLogout): Revoke all over the same recovery socket, after a typed yes. */
+/** `ovis logout` (scripts/plugin-logout.ts runLogout): Revoke all over the local socket, after a typed yes. */
 async function logout(): Promise<number> {
-  const { runLogout } = await import("./plugin-recover.ts");
-  return await withRecoveryIo((io) => runLogout({ ...io, label: hostname(), account: async () => {
+  const { runLogout } = await import("./plugin-logout.ts");
+  return await withLogoutIo((io) => runLogout({ ...io, label: hostname(), account: async () => {
     const health = await appHealth();
     if (health === null) return null;
     if (serverDoor() !== null || !health.tokenRequired) return await accountOf();
@@ -1673,7 +1649,7 @@ async function leaveListing(account: string): Promise<boolean> {
   } catch { return false; }
 }
 
-async function withRecoveryIo(run: (io: import("./plugin-recover.ts").RecoverIo) => Promise<number>): Promise<number> {
+async function withLogoutIo(run: (io: Pick<import("./plugin-logout.ts").LogoutIo, "out" | "terminal" | "platform" | "ask" | "send">) => Promise<number>): Promise<number> {
   const { askRecovery } = await import("../server/account/recovery.ts");
   const { createInterface } = await import("node:readline/promises");
   const lines = process.stdin.isTTY === true ? createInterface({ input: process.stdin, output: process.stdout }) : null;
@@ -1688,29 +1664,16 @@ async function withRecoveryIo(run: (io: import("./plugin-recover.ts").RecoverIo)
   } finally { lines?.close(); }
 }
 
-/** `ovis confirm` (scripts/plugin-confirm.ts): this PC's confirm page, opened in a browser where there is a desktop. */
-async function confirm(): Promise<number> {
-  const { runConfirm } = await import("./plugin-confirm.ts");
-  return await runConfirm({
-    stateDir: runningStateDir(APP_STATE_DIR), platform: process.platform, uid: process.getuid?.(),
-    env: { DISPLAY: process.env["DISPLAY"], WAYLAND_DISPLAY: process.env["WAYLAND_DISPLAY"] },
-    out: (text) => process.stdout.write(text),
-    open: (url) => { spawn("xdg-open", [url], { stdio: "ignore", detached: true }).on("error", () => {}).unref(); },
-  });
-}
+/** Plain `ovis`: `status`, as every release gave it. */
 
-const cliContext = (): CliContext => ({ account: accountOpensAll(), tui: platform() !== "win32" });
-
-/** Plain `ovis`: the help where a person sits at a terminal. A script or a pipe gets `status`, as every release gave it. */
-
-// install.sh's launcher greps this file for COMMAND_ALIASES (scripts/plugin-runtime.ts), "link" and "tui" to tell a
+// install.sh's launcher greps this file for COMMAND_ALIASES (scripts/plugin-runtime.ts) and "link" to tell a
 // checkout that knows a command from one that predates it: keep each of them named here
 export async function runPlugin(): Promise<void> {
   const words = process.argv.slice(2);
   // internal (server/supervisor.ts), so it is no command of the CLI's
   if (words[0] === "launcher-handover") process.exit(await launcherHandover(words.slice(1)));
-  if (isBareTui(words)) process.exit(await status());
-  const parsed = parseCommand(words, cliContext());
+  if (words.length === 0) process.exit(await status());
+  const parsed = early;
   if (parsed.kind === "help") {
     process.stdout.write(parsed.text);
     process.exit(0);
@@ -1745,11 +1708,8 @@ export async function runPlugin(): Promise<void> {
     case "link": process.exit(await linkCommand(args));
     case "join": process.exit(await joinCommand(args));
     case "logout": process.exit(await logout());
-    case "recover": process.exit(await recover(args));
-    case "confirm": process.exit(await confirm());
     case "phone": process.exit(await phone());
     case "phone-setup": process.exit(await phoneSetup());
-    case "tui": process.exit(await runTui(args));
   }
 }
 

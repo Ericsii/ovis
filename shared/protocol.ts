@@ -30,7 +30,6 @@ export type {
   PaneScrollInfo,
   ReadFormat,
   ReadSource,
-  Subscription as HerdrSubscriptionSpec,
   TabInfo,
   WorkspaceInfo,
 } from "./herdr-api.generated.ts";
@@ -84,6 +83,7 @@ export type PaneContext = { used: number; window: number | null };
 /**
  * `background_tasks`: an OmO pane's `task` children, a Claude Code or OpenCode pane's subagents and background commands, or an agy or grok pane's background tasks, still running, counted by the server; absent when none.
  * `background_wait`: the pane is at rest while work its turn started still runs, and the turn goes on when it ends (server/background-wait.ts); absent when not.
+ * `turn_failed`: the pane is at rest (`idle`) because its last turn ended in a failure the agent's own records name (Claude Code, Codex, OmO, GJC, Letta), until it works, asks or answers again; absent when not, and for an agent that records none. The status stays `idle`, so a client that does not know the field draws what it drew.
  * `plan`: how far the pane's agent's task list or checklist has progressed; absent when it keeps none.
  * `context`: how much of its context a Claude Code or Codex pane's last request filled, read from its transcript as the chat's ring reads it; absent before one reports it.
  *
@@ -105,7 +105,7 @@ export type HerdrPane = PaneInfo & SidebarWorkHint & {
   core_status_time?: CoreStatusTime;
   /** Latest verified Copilot UI activity sample, for badges only. */
   copilot_processing?: boolean;
-  background_tasks?: number; background_wait?: true; plan?: PlanSummary; context?: PaneContext;
+  background_tasks?: number; background_wait?: true; turn_failed?: true; plan?: PlanSummary; context?: PaneContext;
   parent_pane_id?: string;
   /** Stop on this pane cancels a keeper session rather than interrupting a TUI. */
   acp_child?: true;
@@ -690,6 +690,17 @@ export type { PortalAuth, PortalAuthMethod, PortalInvite, PortalSignIn, PortalSt
 export type RelayErrorCode = "start_failed" | "identity_unreadable" | "relay_unreachable" | "server_key_refused"
   | "pass_required" | "pass_not_listed" | "pass_limit" | "pass_unavailable" | "pass_refused" | "pass_unsupported";
 
+/**
+ * A firewall on this PC that keeps phones off the direct carrier's port (server/relay/firewall.ts): `blocked` when its
+ * own rules say so, `maybe` when it is on and its rules cannot be read or do not settle it. `command` opens the port:
+ * the person runs it on this PC (in an administrator PowerShell on Windows).
+ */
+export interface DirectFirewall {
+  readonly state: "blocked" | "maybe";
+  readonly port: number;
+  readonly command: string;
+}
+
 /** GET /api/relay; relay and app are configured secure origins, never pairing credentials. */
 export interface RelayStatus {
   readonly phase: "off" | "connecting" | "online" | "error";
@@ -712,9 +723,11 @@ export interface RelayStatus {
   readonly relay_account?: string | null;
   /**
    * Direct connections on this PC's networks (docs/relay.md): whether they are on, and the carriers
-   * listened on now (none while the relay is off). Absent from a server without them.
+   * listened on now (none while the relay is off). Absent from a server without them. `firewall` while this PC's
+   * firewall keeps phones off the port listened on, as far as the PC can tell, until a phone on its home network
+   * has come in directly; absent from an older server.
    */
-  readonly direct?: { readonly on: boolean; readonly carriers: readonly string[] };
+  readonly direct?: { readonly on: boolean; readonly carriers: readonly string[]; readonly firewall?: DirectFirewall };
   /**
    * This PC's relay pass, on Ovis's own relays only (docs/relay.md, "Relay pass"): `state` is where
    * getting one stands (server/relay/pass.ts), `relay` what the relay last said of it (null before it
@@ -1302,6 +1315,8 @@ export interface PromptAnswer {
  *  attach {flow_control:"ack"} opts into per-subscription output credit.
  *  pty-data.flow carries a stream_id and cumulative UTF-8 payload offset;
  *  pty-ack is sent AFTER xterm's write callback, never on receipt or reconnect.
+ *  attach {flow_control:"ack", compress:"zstd"} lets that stream's pty-data come as `zstd`
+ *  (base64, empty `data`); the offset still counts the UTF-8 payload (shared/terminal-zstd.ts).
  *  Slow consumers close with code 4008; the UI requires an explicit pane reopen.
  *
  *  Roles: a connection starts as `interact`. `role {mode:"observe"}` demotes it server-side:
@@ -1361,7 +1376,7 @@ export type ClientMessage =
   /** Subscribe to this connection server's authorized machine document; requires machine-events. */
   | { type: "machine-events"; enabled: boolean; compact_agents?: boolean }
   /** keep_size: the grid is covered (the chat lens), so the attach leaves the shared pty's size as it is */
-  | { type: "attach"; pane_id: string; cols: number; rows: number; flow_control?: "ack"; keep_size?: boolean; /** Understands an explicit fixed:false geometry grant on a Windows mirror. Never grants authority by itself. */ windows_fit?: boolean; /** Opaque browser UUID for device-bound Pi presentation receipts only; never input authority. */ receipt_resume_id?: string }
+  | { type: "attach"; pane_id: string; cols: number; rows: number; flow_control?: "ack"; /** Output of this stream may come zstd-compressed (shared/terminal-zstd.ts); an older server ignores it. */ compress?: "zstd"; keep_size?: boolean; /** Understands an explicit fixed:false geometry grant on a Windows mirror. Never grants authority by itself. */ windows_fit?: boolean; /** Opaque browser UUID for device-bound Pi presentation receipts only; never input authority. */ receipt_resume_id?: string }
   | { type: "detach"; pane_id: string }
   /** Native invalidations require "conversation-watch" and an attachment; observers may subscribe.
    * Detaching clears interest, so reconnect/reattach must enable it again. REST remains authoritative.
@@ -1544,6 +1559,7 @@ export interface ClientConnectionTrace {
  */
 export type ServerFeature = typeof ACCOUNT_OPENS_ALL_CAPABILITY | "submit" | "pending-input" | "pending-hold" | "secret-input" | "input-ready" | "take-over" | "watch" | "conversation-watch" | "ping" | "terminal-insert" | "agent-only" | "machine-events" | "terminal-history" | "terminal-modes" | "input-receipt" | "conversation-search" | "conversation-watch-detached" | "prompt-watch" | "secret-prompts-2" | "secret-prompts-3" | "fap-events"
   | ServerBrowserFeature
+  | "server-browser-off"
   /** a person may take an agent's tab of that browser: `browser-control` and `browser-input` */
   | "browser-control";
 
@@ -1551,7 +1567,9 @@ export type ServerFeature = typeof ACCOUNT_OPENS_ALL_CAPABILITY | "submit" | "pe
  * `server-browser`: the PC runs a browser of its own for its agents (server/browser-host/host.ts): Settings offers it as
  * the desktop app's built-in one. `server-browser-download`: it would, but has no Chrome or Edge, so Settings offers
  * its owner Chrome for Testing to download (POST /api/browser/chrome, server/browser-host/download.ts); once that is
- * in, the PC lists `server-browser` instead in a new `features` frame.
+ * in, the PC lists `server-browser` instead in a new `features` frame. `server-browser-off`, beside `server-browser`: its
+ * setting is off, so it has no agents' tabs and a device asks it for none (no reads of /browser/*) until a new
+ * `features` frame lists it no more.
  */
 export type ServerBrowserFeature = "server-browser" | "server-browser-download";
 
@@ -1561,6 +1579,33 @@ export type ChromeDownloadState =
   | { state: "downloading"; received: number; total: number }
   | { state: "installing" }
   | { state: "failed"; error: string };
+
+/** what a browser call did (`ovis_browser_<call>`), a tab call by its action (`tab_new`, `tab_select`, `tab_close`) */
+export type BrowserStepCall = "open" | "back" | "snapshot" | "click" | "hover" | "type" | "press" | "select" | "wait" | "screenshot" | "evaluate" | "tab_new" | "tab_select" | "tab_close";
+
+/**
+ * One browser call an agent made that worked (server/agent-tools/browser-calls.ts), as the right panel tells it in a
+ * line: `target`, the element's name in the agent's last outline of the page (a click's, a hover's, a field typed in or
+ * chosen in) or a named key pressed (never a character, never the text typed); `title`, the page's title where it acted
+ * (a page's own words, an address in it without its query); `address`, the page's address without its query and
+ * fragment; `tab`, the browser's id of the tab it acted on (the target id the PC's own browser lists its tabs by), null
+ * for a tab it closed. `at`: ms since the epoch.
+ */
+export interface BrowserStep {
+  at: number;
+  call: BrowserStepCall;
+  target: string | null;
+  title: string;
+  address: string;
+  tab: string | null;
+}
+
+/** GET /api/browser/steps: each pane's latest browser steps, newest first, its pane's newest first; `agent` null for a shell's calls */
+export interface BrowserPaneSteps {
+  pane: string;
+  agent: string | null;
+  steps: BrowserStep[];
+}
 
 export type ServerMessage =
   | { type: "machine-event"; event: MachineEvent }
@@ -1581,7 +1626,7 @@ export type ServerMessage =
    * attach), drawn but never asked again for side effects such as a clipboard write. Live output and
    * older bridges omit it.
    */
-  | { type: "pty-data"; pane_id: string; data: string; flow?: { stream_id: string; offset: number }; replay?: true }
+  | { type: "pty-data"; pane_id: string; data: string; /** Only to an attach that offered `compress`: this frame's output as the stream's next zstd bytes, base64, with `data` empty. */ zstd?: string; flow?: { stream_id: string; offset: number }; replay?: true }
   | { type: "pty-exit"; pane_id: string; code: number | null }
   /** a pane that waited for another web bridge to let go of its terminal (error `attach_held`) is attached again */
   | { type: "attach-resumed"; pane_id: string }
@@ -1630,7 +1675,7 @@ export type ServerMessage =
   /** this PC's clock (ms) as it sent a frame with held IDs: their ends are reckoned on the page's clock from it */ server_time?: number }
   | { type: "secret-result"; id: number; pane_id: string; ok: boolean; code?: string }
   /** agent-status push for ANY pane, attached or not (server-side status collector) */
-  | { type: "pane-status"; pane_id: string; agent_status: AgentStatus; finish_id?: number; finish_epoch?: string; /** a pane's running background tasks (OmO's, or a Claude Code pane's subagents and commands), when the frame is about them: it changes no status */ background_tasks?: number; /** every frame says it: absent, the pane does not wait on its turn's background work */ background_wait?: true; /** a pane's plan, when the frame is about it (null: it keeps none now); it changes no status */ plan?: PlanSummary | null; /** a pane's context, when the frame is about it (null: none reported now); it changes no status */ context?: PaneContext | null; /** the hub's time of this status change (HerdrPane.changed_at), when the frame changes the status */ changed_at?: number }
+  | { type: "pane-status"; pane_id: string; agent_status: AgentStatus; finish_id?: number; finish_epoch?: string; /** a pane's running background tasks (OmO's, or a Claude Code pane's subagents and commands), when the frame is about them: it changes no status */ background_tasks?: number; /** every frame says it: absent, the pane does not wait on its turn's background work */ background_wait?: true; /** every frame says it: absent, the pane does not rest on a failed turn (HerdrPane.turn_failed) */ turn_failed?: true; /** a pane's plan, when the frame is about it (null: it keeps none now); it changes no status */ plan?: PlanSummary | null; /** a pane's context, when the frame is about it (null: none reported now); it changes no status */ context?: PaneContext | null; /** the hub's time of this status change (HerdrPane.changed_at), when the frame changes the status */ changed_at?: number }
     & SidebarWorkHint & { core_status_time?: CoreStatusTime }
   /** Native transcript invalidation for an interested attached pane; signature is opaque, not a REST ETag. Refetch the existing conversation endpoint. */
   | { type: "conversation-changed"; pane_id: string; signature: string }

@@ -11,6 +11,7 @@ import { MachineRelay } from "./machine-relay.ts";
 import { MachineManager } from "./machines.ts";
 import { startFakePushService } from "./push.fake.ts";
 import { createServer } from "./index.ts";
+import { withTestServer } from "./server-test-helpers.ts";
 import { loadRelayIdentity } from "./relay/identity.ts";
 import { FakeAccountService } from "../shared/account-service-fake.ts";
 import { pressInto, registerSnapshotPc } from "./account/listed-pc.test-helpers.ts";
@@ -651,7 +652,7 @@ it("revoking every device closes relayed remote terminals through /ws?machine_id
 
 it("a revocation of every device that cannot be persisted changes nothing, and once it can, every credential issued before is void", async () => {
   const root = mkdtempSync(join(tmpdir(), "herdr-device-revoke-all-write-"));
-  // Step 1 changes nothing on a failed registry write; Step 2 fails closed on a failed durable deny.
+  // There is no durable credential yet: an unsuccessful first gate write must spend neither candidate nor code.
   const options = { port: 0, stateDir: root, token: "", tailscaleOwner: null } as const;
   const startOptedOut = () => {
     const previous = process.env["OVIS_ACCOUNT_OPENS_ALL"];
@@ -1128,11 +1129,9 @@ it.each([
       expect(await failed.json()).toMatchObject({ error: { code: "internal_error" } });
       expect(new DeviceStore(root).match(paired.token)).not.toBeNull();
     } finally { fsync.mockRestore(); }
-    if (accountOpensAll) {
-      const remote = await revoke({ "x-forwarded-for": "100.64.0.9" });
-      expect(remote.status).toBe(403);
-      expect(await remote.json()).toMatchObject({ error: { code: "strict" } });
-    }
+    const remote = await revoke({ "x-forwarded-for": "100.64.0.9" });
+    expect(remote.status).toBe(403);
+    expect(await remote.json()).toMatchObject({ error: { code: target === "all devices" ? "local_required" : "older_device" } });
     expect((await revoke()).status).toBe(target === "all devices" ? 200 : 204);
     expect(new DeviceStore(root).match(paired.token)).toBeNull();
   } finally { server.stop(); rmSync(root, { recursive: true, force: true }); }
@@ -1416,9 +1415,9 @@ it("POST /api/devices/pair/cancel with a code ends only that pairing, not one st
   }
 });
 
-it("ends an events stream the open LAN let in once the gate closes, and refuses its next one", async () => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-open-stream-"));
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, sidecar: false });
+it("ends an events stream the open LAN let in once the gate closes, and refuses its next one", () => withTestServer({
+  prefix: "ovis-open-stream-", tailscaleOwner: null, sidecar: false,
+}, async (app) => {
   const base = `http://127.0.0.1:${app.port}`;
   const stranger = { "x-forwarded-for": "192.168.0.20" };
   const abort = new AbortController();
@@ -1431,10 +1430,8 @@ it("ends an events stream the open LAN let in once the gate closes, and refuses 
     expect((await fetch(`${base}/api/machines/events`, { headers: stranger })).status).toBe(401);
   } finally {
     abort.abort();
-    app.stop();
-    rmSync(stateDir, { recursive: true, force: true });
   }
-}, 15_000);
+}), 15_000);
 
 it("ends a socket the open LAN let in once the first device is paired, and refuses its next one", async () => {
   const stateDir = mkdtempSync(join(tmpdir(), "ovis-open-socket-"));
@@ -1475,24 +1472,19 @@ it("ends a socket the open LAN let in once the first device is paired, and refus
   }
 }, 15_000);
 
-it("a pairing code the open LAN started does not pair once the first device closed the gate", async () => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-open-code-"));
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, machines: false, sidecar: false });
+it("a pairing code the open LAN started does not pair once the first device closed the gate", () => withTestServer({
+  prefix: "ovis-open-code-", tailscaleOwner: null, machines: false, sidecar: false,
+}, async (app) => {
   const base = `http://127.0.0.1:${app.port}`;
   const stranger = { ...guard, "x-forwarded-for": "192.168.0.20" };
-  try {
-    const store = app.context.services.devices;
-    const phone = store.pair(store.startPairing().code, "Phone", "drive")!;
-    const started = await fetch(`${base}/api/devices/pair/start`, { method: "POST", headers: stranger });
-    expect(started.status).toBe(200);
-    const { code } = await started.json() as { code: string };
-    store.match(phone.token);
-    expect(store.gated).toBe(true);
-    const redeemed = await fetch(`${base}/api/devices/pair`, { method: "POST", headers: stranger, body: JSON.stringify({ code, label: "Stranger" }) });
-    expect([redeemed.ok, redeemed.headers.get("set-cookie")]).toEqual([false, null]);
-    expect(store.list(null).map((device) => device.label)).toEqual(["Phone"]);
-  } finally {
-    app.stop();
-    rmSync(stateDir, { recursive: true, force: true });
-  }
-});
+  const store = app.context.services.devices;
+  const phone = store.pair(store.startPairing().code, "Phone", "drive")!;
+  const started = await fetch(`${base}/api/devices/pair/start`, { method: "POST", headers: stranger });
+  expect(started.status).toBe(200);
+  const { code } = await started.json() as { code: string };
+  store.match(phone.token);
+  expect(store.gated).toBe(true);
+  const redeemed = await fetch(`${base}/api/devices/pair`, { method: "POST", headers: stranger, body: JSON.stringify({ code, label: "Stranger" }) });
+  expect([redeemed.ok, redeemed.headers.get("set-cookie")]).toEqual([false, null]);
+  expect(store.list(null).map((device) => device.label)).toEqual(["Phone"]);
+}));

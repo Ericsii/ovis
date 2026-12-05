@@ -6,10 +6,11 @@
 import type { TelemetrySettings } from "../../shared/telemetry.ts";
 import { MAX_PINS, mirrorPalette, SHARED_SETTING_KEYS, type SharedSettingKey } from "../../shared/preferences.ts";
 import { browserBlockedSites } from "../../shared/browser-policy.ts";
+import { cutText } from "../../shared/cut-text.ts";
 import { createContext, createElement, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { DEFAULT_THEME, terminalColors, themeColor as themeTableColor, type DrawnTheme, type ThemeId } from "./themes.ts";
 import { bootRows, drawnTheme, NO_CUSTOM_THEMES, sanitizeCustomThemes, type CustomThemes } from "./customThemes.ts";
-import { LANGUAGE_SETTINGS, LOCALE_TAGS, resolveLanguage, setCurrentLanguage, type Language, type LanguageSetting } from "./i18n.ts";
+import { LANGUAGE_SETTINGS, languageLoaded, loadLanguage, LOCALE_TAGS, resolveLanguage, setCurrentLanguage, type Language, type LanguageSetting } from "./i18n.ts";
 import type { AlertPrefs, DoneAlerts } from "../../shared/notify-policy.ts";
 import { AGENT_GROUP_SORTS, type AgentGroupSort } from "../../shared/attention.ts";
 import { chatFontStack, sanitizeFontFamily } from "./fontFamily.ts";
@@ -63,7 +64,19 @@ import { sanitizeGroupNames, sanitizeGroupOf } from "./namedAgentGroups.ts";
 import { WEB_LINK_TARGETS, type WebLinkTarget } from "./webPanel.ts";
 import { FILE_OPEN_TARGETS, type FilePresentation } from "./filePresentation.ts";
 import { browserToolChoices, type BrowserToolChoices } from "../../shared/browser-tools.ts";
+import { agentBrowserChoice, OVIS_AGENT_BROWSER, type AgentBrowserChoice } from "../../shared/browser-own.ts";
 import { CLAUDE_EFFORTS, CLAUDE_LAUNCH_MODES, CODEX_EFFORTS, CODEX_LAUNCH_MODES, launchChoiceFault, sanitizeAgentModels, sanitizeAgentPermissions, type AgentModels, type AgentPermissions, type ClaudeLaunchMode, type CodexLaunchMode } from "./agentLaunchMode.ts";
+
+/** Settings → the switch atop the sidebar: the PCs and workspaces list and the Agents list, or one of them alone */
+export type SidebarLists = "all" | "workspaces" | "agents";
+
+/**
+ * The switch's choice of lists while Settings → Appearance turns the switch on; null while it is off, with both lists and
+ * no switch. Hide the Agents list wins: with it on the sidebar already has one list, so the switch is neither offered nor drawn.
+ */
+export function shownSidebarLists(settings: Pick<Settings, "sidebarListSwitch" | "sidebarLists" | "sidebarAgentTree" | "sidebarHideAgentsList">): SidebarLists | null {
+  return settings.sidebarListSwitch && !(settings.sidebarAgentTree && settings.sidebarHideAgentsList) ? settings.sidebarLists : null;
+}
 
 export interface Settings {
   terminalInputMode: "auto" | "line" | "direct";
@@ -87,6 +100,11 @@ export interface Settings {
   sidebarContext: boolean;
   foldHelpers: boolean;
   sidebarAgentTree: boolean;
+  sidebarHideAgentsList: boolean;
+  /** Settings → Appearance: the switch atop the sidebar, off by default */
+  sidebarListSwitch: boolean;
+  /** the lists this device's sidebar shows, from the switch at its top: both, or one of them at full height */
+  sidebarLists: SidebarLists;
   pcLoad: boolean | null;
   agentOrder: AgentOrder;
   agentGroups: boolean;
@@ -156,7 +174,6 @@ export interface Settings {
    *  herdr's window does after `herdr tab focus` or a click there; off: only this device's own picks move it */
   followHerdrFocus: boolean;
   sidebarPeek: boolean;
-  phoneInbox: boolean | null;
   sidebarBackgroundWorkspaces: boolean;
   chatFontSize: number | null;
   chatFontFamily: string;
@@ -232,6 +249,8 @@ export interface Settings {
   codexLaunchEffort: (typeof CODEX_EFFORTS)[number] | "";
   /** the browser tool each agent this PC's server starts is given (shared/browser-tools.ts); an agent absent gets none */
   agentBrowserTools: BrowserToolChoices;
+  /** the browser agents' browser calls drive on the PC: the Ovis one, or the person's own (shared/browser-own.ts) */
+  agentBrowser: AgentBrowserChoice;
   agentHarnessTool: HarnessToolSetting;
   /** Settings -> Agents -> pi: a pi this PC's server starts asks before each shell command (server/approvals/pi.ts); off, it gets no approval extension */
   piApprovals: boolean;
@@ -249,9 +268,9 @@ export type DiffStyle = (typeof DIFF_STYLES)[number];
 type TelemetrySourceSettings = Omit<Settings,
   "keyBarExtras" | "keyBarItems" | "keyBarCustomItems" | "keyBarOwnKeys" | "keyBarCustomStyle" | "shortcutOverrides" | "herdrPrefixKeys" | "terminalFontFamily" | "chatFontFamily" | "uiFontFamily"
   | "quickReplies" | "agentLocks" | "lockedAgents" | "opencodeParentEnds" | "ompHeldFiles" | "restoreReplacedServer" | "restoreLostScreen" | "agentNamedGroups" | "agentGroupNames" | "agentGroupOf" | "usageOrder" | "usageHidden" | "fileOpen" | "filesPanel" | "webLinks" | "reuseExternalLinkTab" | "builtInBrowser" | "browserBlockedSites" | "claudeLaunchMode" | "codexLaunchMode"
-  | "claudeLaunchModel" | "claudeLaunchEffort" | "codexLaunchModel" | "codexLaunchEffort" | "agentBrowserTools"
+  | "claudeLaunchModel" | "claudeLaunchEffort" | "codexLaunchModel" | "codexLaunchEffort" | "agentBrowserTools" | "agentBrowser"
   | "agentHarnessTool" | "piApprovals" | "agentPermissions" | "agentModels"
-  | "followHerdrFocus" | "sidebarPeek" | "phoneInbox" | "sidebarBackgroundWorkspaces" | "codexDrag" | "memoryNotes" | "composerArtifacts" | "composerPasteSend" | "composerBtw" | "terminalMirrorWrap" | "sidebarFilter" | "sidebarContext" | "sidebarAgentTree" | "foldHelpers" | "pcLoad"
+  | "followHerdrFocus" | "sidebarPeek" | "sidebarBackgroundWorkspaces" | "codexDrag" | "memoryNotes" | "composerArtifacts" | "composerPasteSend" | "composerBtw" | "terminalMirrorWrap" | "sidebarFilter" | "sidebarContext" | "sidebarAgentTree" | "sidebarHideAgentsList" | "sidebarListSwitch" | "sidebarLists" | "foldHelpers" | "pcLoad"
   | "expandThinking" | "foldWork" | "customThemes" | "markdownStyle" | "autoTabNames" | "voiceEngine" | "agentGroups" | "agentGroupSort" | "terminalImages" | "terminalAttachButton"
   | "terminalKeyboardOnRequest" | "terminalFoldKeyBar" | "chatKeyRow" | "terminalDoubleTapPaste" | "keyBarHaptics" | "terminalSecretField" | "fileFontSize" | "fileFontBase" | "editTextFiles" | "reopenFileOnReturn" | "phoneTabs">;
 
@@ -341,7 +360,6 @@ export const SETTING_SCOPE = {
   codexDrag: "device",
   memoryNotes: "device",
   sidebarPeek: "device",
-  phoneInbox: "device",
   sidebarBackgroundWorkspaces: "device",
   chatFontSize: "device", chatFontFamily: "device", fileFontSize: "device", fileFontBase: "device", uiFontSize: "device", uiFontFamily: "device", chatWidth: "device", enterSends: "device",
   expandThinking: "device", foldWork: "device",
@@ -352,6 +370,9 @@ export const SETTING_SCOPE = {
   sidebarContext: "device",
   foldHelpers: "device",
   sidebarAgentTree: "device",
+  sidebarHideAgentsList: "device",
+  sidebarListSwitch: "device",
+  sidebarLists: "device",
   pcLoad: "device",
   agentGroups: "device", agentGroupSort: "device",
   keepScreenOn: "device", alertsOn: "device", alertInput: "device", alertDone: "device", alertSound: "device",
@@ -361,6 +382,7 @@ export const SETTING_SCOPE = {
   claudeLaunchMode: "shared", codexLaunchMode: "shared",
   claudeLaunchModel: "shared", claudeLaunchEffort: "shared", codexLaunchModel: "shared", codexLaunchEffort: "shared",
   agentBrowserTools: "shared",
+  agentBrowser: "shared",
   agentHarnessTool: "shared",
   piApprovals: "shared",
   agentPermissions: "shared",
@@ -389,6 +411,9 @@ export const DEFAULT_SETTINGS: Settings = {
   sidebarContext: false,
   foldHelpers: false,
   sidebarAgentTree: false,
+  sidebarHideAgentsList: false,
+  sidebarListSwitch: false,
+  sidebarLists: "all",
   pcLoad: null,
   agentOrder: "waiting",
   agentGroups: false,
@@ -429,7 +454,6 @@ export const DEFAULT_SETTINGS: Settings = {
   codexDrag: false,
   memoryNotes: false,
   sidebarPeek: false,
-  phoneInbox: null,
   sidebarBackgroundWorkspaces: false,
   chatFontSize: null,
   fileFontSize: null,
@@ -484,6 +508,7 @@ export const DEFAULT_SETTINGS: Settings = {
   codexLaunchModel: "",
   codexLaunchEffort: "",
   agentBrowserTools: {},
+  agentBrowser: OVIS_AGENT_BROWSER,
   agentHarnessTool: HARNESS_TOOL_DEFAULT,
   piApprovals: true,
   agentPermissions: {},
@@ -609,6 +634,9 @@ export function sanitizeSettings(raw: unknown): Settings {
     sidebarContext: typeof record["sidebarContext"] === "boolean" ? record["sidebarContext"] : DEFAULT_SETTINGS.sidebarContext,
     foldHelpers: typeof record["foldHelpers"] === "boolean" ? record["foldHelpers"] : DEFAULT_SETTINGS.foldHelpers,
     sidebarAgentTree: typeof record["sidebarAgentTree"] === "boolean" ? record["sidebarAgentTree"] : DEFAULT_SETTINGS.sidebarAgentTree,
+    sidebarHideAgentsList: typeof record["sidebarHideAgentsList"] === "boolean" ? record["sidebarHideAgentsList"] : DEFAULT_SETTINGS.sidebarHideAgentsList,
+    sidebarListSwitch: typeof record["sidebarListSwitch"] === "boolean" ? record["sidebarListSwitch"] : DEFAULT_SETTINGS.sidebarListSwitch,
+    sidebarLists: record["sidebarLists"] === "all" || record["sidebarLists"] === "workspaces" || record["sidebarLists"] === "agents" ? record["sidebarLists"] : DEFAULT_SETTINGS.sidebarLists,
     pcLoad: typeof record["pcLoad"] === "boolean" ? record["pcLoad"] : null,
     agentOrder: record["agentOrder"] === "waiting" || record["agentOrder"] === "workspace" || record["agentOrder"] === "activity" ? record["agentOrder"] : DEFAULT_SETTINGS.agentOrder,
     agentGroups: typeof record["agentGroups"] === "boolean" ? record["agentGroups"] : DEFAULT_SETTINGS.agentGroups,
@@ -663,7 +691,6 @@ export function sanitizeSettings(raw: unknown): Settings {
     codexDrag: record["codexDrag"] === true,
     memoryNotes: record["memoryNotes"] === true,
     sidebarPeek: record["sidebarPeek"] === true,
-    phoneInbox: typeof record["phoneInbox"] === "boolean" ? record["phoneInbox"] : null,
     sidebarBackgroundWorkspaces: record["sidebarBackgroundWorkspaces"] === true,
     chatFontFamily: sanitizeFontFamily(record["chatFontFamily"]),
     chatWidth: CHAT_WIDTHS.includes(record["chatWidth"] as ChatWidth) ? record["chatWidth"] as ChatWidth : DEFAULT_SETTINGS.chatWidth,
@@ -684,7 +711,7 @@ export function sanitizeSettings(raw: unknown): Settings {
     alertDone: record["alertDone"] === "off" || record["alertDone"] === "long" || record["alertDone"] === "always" ? record["alertDone"] : DEFAULT_SETTINGS.alertDone,
     alertSound: typeof record["alertSound"] === "boolean" ? record["alertSound"] : DEFAULT_SETTINGS.alertSound,
     quickReplies: Array.isArray(record["quickReplies"])
-      ? record["quickReplies"].filter((reply): reply is string => typeof reply === "string").slice(0, QUICK_REPLIES_MAX).map((reply) => reply.slice(0, QUICK_REPLY_MAX_CHARS))
+      ? record["quickReplies"].filter((reply): reply is string => typeof reply === "string").slice(0, QUICK_REPLIES_MAX).map((reply) => cutText(reply, QUICK_REPLY_MAX_CHARS))
       : [...DEFAULT_SETTINGS.quickReplies],
     showQuickReplies: typeof record["showQuickReplies"] === "boolean" ? record["showQuickReplies"] : DEFAULT_SETTINGS.showQuickReplies,
     showUsage: typeof record["showUsage"] === "boolean" ? record["showUsage"] : DEFAULT_SETTINGS.showUsage,
@@ -716,6 +743,7 @@ export function sanitizeSettings(raw: unknown): Settings {
     codexLaunchModel: launchModel("codex", record["codexLaunchModel"]),
     codexLaunchEffort: CODEX_EFFORTS.find((level) => level === record["codexLaunchEffort"]) ?? DEFAULT_SETTINGS.codexLaunchEffort,
     agentBrowserTools: browserToolChoices(record["agentBrowserTools"]),
+    agentBrowser: agentBrowserChoice(record["agentBrowser"]),
     agentHarnessTool: harnessToolSetting(record["agentHarnessTool"]),
     piApprovals: typeof record["piApprovals"] === "boolean" ? record["piApprovals"] : DEFAULT_SETTINGS.piApprovals,
     agentPermissions: sanitizeAgentPermissions(record["agentPermissions"]),
@@ -775,7 +803,9 @@ export const COMPOSER_BTW_STORAGE_KEY = "ovis:composer-btw";
 export const SIDEBAR_CONTEXT_STORAGE_KEY = "ovis:sidebar-context";
 export const FOLD_HELPERS_STORAGE_KEY = "ovis:fold-helpers";
 export const SIDEBAR_AGENT_TREE_STORAGE_KEY = "ovis:sidebar-agent-tree";
-export const PHONE_INBOX_STORAGE_KEY = "ovis:phone-inbox";
+export const SIDEBAR_HIDE_AGENTS_LIST_STORAGE_KEY = "ovis:sidebar-hide-agents-list";
+export const SIDEBAR_LIST_SWITCH_STORAGE_KEY = "ovis:sidebar-list-switch";
+export const SIDEBAR_LISTS_STORAGE_KEY = "ovis:sidebar-lists";
 /**
  * Settings are saved whole, so `enterSends: true` in ovis:settings was written by any change at all,
  * not chosen; only its `false` was a choice (the old default was true), and it counts while this key holds none.
@@ -876,7 +906,9 @@ const SEPARATE_STORAGE_KEYS: readonly (readonly [keyof Settings, string])[] = [
   ["sidebarContext", SIDEBAR_CONTEXT_STORAGE_KEY],
   ["foldHelpers", FOLD_HELPERS_STORAGE_KEY],
   ["sidebarAgentTree", SIDEBAR_AGENT_TREE_STORAGE_KEY],
-  ["phoneInbox", PHONE_INBOX_STORAGE_KEY],
+  ["sidebarHideAgentsList", SIDEBAR_HIDE_AGENTS_LIST_STORAGE_KEY],
+  ["sidebarListSwitch", SIDEBAR_LIST_SWITCH_STORAGE_KEY],
+  ["sidebarLists", SIDEBAR_LISTS_STORAGE_KEY],
   ["terminalImages", TERMINAL_IMAGES_STORAGE_KEY],
   ["terminalAttachButton", TERMINAL_ATTACH_BUTTON_STORAGE_KEY],
   ["terminalKeyboardOnRequest", TERMINAL_KEYBOARD_ON_REQUEST_STORAGE_KEY],
@@ -897,10 +929,6 @@ export function pcLoadOn(settings: Pick<Settings, "pcLoad">, _machines: readonly
   return settings.pcLoad ?? true;
 }
 
-export function phoneInboxOn(settings: Pick<Settings, "phoneInbox">): boolean {
-  return settings.phoneInbox ?? false;
-}
-
 export function enterSendsOn(settings: Pick<Settings, "enterSends">, touch: boolean): boolean {
   return settings.enterSends ?? !touch;
 }
@@ -916,8 +944,9 @@ export function loadSettings(): Settings {
   const barInMain = typeof main === "object" && main !== null && (Array.isArray((main as Record<string, unknown>)["keyBarItems"]) || Array.isArray((main as Record<string, unknown>)["keyBarExtras"]));
   const merged = stored.themes === null ? settings : sanitizeSettings({ ...settings, ...stored.themes });
   const voiceLanguage = readStorageJson(VOICE_LANGUAGE_STORAGE_KEY);
-  const { agentGroups, agentGroupSort, phoneTabs, keyBarCustomStyle, voiceEngine } = sanitizeSettings({
+  const { agentGroups, agentGroupSort, phoneTabs, keyBarCustomStyle, voiceEngine, sidebarLists } = sanitizeSettings({
     agentGroups: readStorageJson(AGENT_GROUPS_STORAGE_KEY),
+    sidebarLists: readStorageJson(SIDEBAR_LISTS_STORAGE_KEY),
     agentGroupSort: readStorageJson(AGENT_GROUP_SORT_STORAGE_KEY),
     phoneTabs: readStorageJson(PHONE_TABS_STORAGE_KEY),
     keyBarCustomStyle: readStorageJson(KEY_BAR_CUSTOM_STYLE_STORAGE_KEY),
@@ -936,6 +965,7 @@ export function loadSettings(): Settings {
     voiceLanguage: isDictationLanguage(voiceLanguage) ? voiceLanguage : merged.voiceLanguage,
     agentGroups,
     agentGroupSort,
+    sidebarLists,
     ...readFileFont(),
     composerArtifacts: readBool(COMPOSER_ARTIFACTS_STORAGE_KEY, DEFAULT_SETTINGS.composerArtifacts),
     expandThinking: readBool(EXPAND_THINKING_STORAGE_KEY, DEFAULT_SETTINGS.expandThinking),
@@ -947,7 +977,8 @@ export function loadSettings(): Settings {
     sidebarContext: readBool(SIDEBAR_CONTEXT_STORAGE_KEY, DEFAULT_SETTINGS.sidebarContext),
     foldHelpers: readBool(FOLD_HELPERS_STORAGE_KEY, DEFAULT_SETTINGS.foldHelpers),
     sidebarAgentTree: readBool(SIDEBAR_AGENT_TREE_STORAGE_KEY, DEFAULT_SETTINGS.sidebarAgentTree),
-    phoneInbox: readChosen(PHONE_INBOX_STORAGE_KEY),
+    sidebarHideAgentsList: readBool(SIDEBAR_HIDE_AGENTS_LIST_STORAGE_KEY, DEFAULT_SETTINGS.sidebarHideAgentsList),
+    sidebarListSwitch: readBool(SIDEBAR_LIST_SWITCH_STORAGE_KEY, DEFAULT_SETTINGS.sidebarListSwitch),
     terminalImages: readChosen(TERMINAL_IMAGES_STORAGE_KEY) ?? (readChosen(LEGACY_TERMINAL_IMAGES_STORAGE_KEY) === true ? true : null),
     terminalAttachButton: readBool(TERMINAL_ATTACH_BUTTON_STORAGE_KEY, DEFAULT_SETTINGS.terminalAttachButton),
     terminalKeyboardOnRequest: readBool(TERMINAL_KEYBOARD_ON_REQUEST_STORAGE_KEY, DEFAULT_SETTINGS.terminalKeyboardOnRequest),
@@ -1057,6 +1088,7 @@ interface SettingsContextValue {
 }
 
 const SettingsContext = createContext<SettingsContextValue | null>(null);
+const SettingsRefContext = createContext<Readonly<{ current: Settings }> | null>(null);
 
 export function SettingsProvider({ children }: { children: ReactNode }) {
   const [settings, setSettings] = useState<Settings>(loadSettings);
@@ -1074,17 +1106,18 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const onStorage = (event: StorageEvent): void => {
-      if (event.storageArea !== window.localStorage || (event.key !== SETTINGS_STORAGE_KEY && event.key !== ENTER_SENDS_STORAGE_KEY && event.key !== VOICE_ENGINE_STORAGE_KEY && event.key !== VOICE_LANGUAGE_STORAGE_KEY && event.key !== PHONE_TABS_STORAGE_KEY && event.key !== TERMINAL_SECRET_FIELD_STORAGE_KEY && event.key !== KEY_BAR_STORAGE_KEY && event.key !== KEY_BAR_OWN_STORAGE_KEY && event.key !== KEY_BAR_CUSTOM_STYLE_STORAGE_KEY && event.key !== null)) return;
+      if (event.storageArea !== window.localStorage || (event.key !== SETTINGS_STORAGE_KEY && event.key !== ENTER_SENDS_STORAGE_KEY && event.key !== VOICE_ENGINE_STORAGE_KEY && event.key !== VOICE_LANGUAGE_STORAGE_KEY && event.key !== PHONE_TABS_STORAGE_KEY && event.key !== TERMINAL_SECRET_FIELD_STORAGE_KEY && event.key !== KEY_BAR_STORAGE_KEY && event.key !== KEY_BAR_OWN_STORAGE_KEY && event.key !== KEY_BAR_CUSTOM_STYLE_STORAGE_KEY && event.key !== SIDEBAR_LISTS_STORAGE_KEY && event.key !== SIDEBAR_LIST_SWITCH_STORAGE_KEY && event.key !== null)) return;
       // the recognition another tab chose: audio must not keep going where this tab last sent it; the phone's tab
       // placement is the device's, so a tab still open moves its row with the one that changed it; so does where a
       // password is typed. The key bar is the device's as well: a tab still open draws the bar another tab
-      // arranged, in the style it chose, and an edit made here is never made on a bar that tab has since changed
+      // arranged, in the style it chose, and an edit made here is never made on a bar that tab has since changed; the
+      // sidebar switch and its lists too, so a tab still open never keeps a choice it would not open with
       const loaded = loadSettings();
-      const { shortcutOverrides, enterSends, voiceEngine, voiceLanguage, phoneTabs, terminalSecretField, keyBarCustomStyle } = loaded;
+      const { shortcutOverrides, enterSends, voiceEngine, voiceLanguage, phoneTabs, terminalSecretField, keyBarCustomStyle, sidebarLists, sidebarListSwitch } = loaded;
       // the arrays this tab holds stay the same ones while their keys are the same: an unrelated save redraws no bar
       const bar = <K extends "keyBarItems" | "keyBarCustomItems" | "keyBarOwnKeys">(key: K): Settings[K] =>
         JSON.stringify(loaded[key]) === JSON.stringify(held.current[key]) ? held.current[key] : loaded[key];
-      const taken = { shortcutOverrides, enterSends, voiceEngine, voiceLanguage, phoneTabs, terminalSecretField, keyBarCustomStyle, keyBarItems: bar("keyBarItems"), keyBarCustomItems: bar("keyBarCustomItems"), keyBarOwnKeys: bar("keyBarOwnKeys") };
+      const taken = { shortcutOverrides, enterSends, voiceEngine, voiceLanguage, phoneTabs, terminalSecretField, keyBarCustomStyle, sidebarLists, sidebarListSwitch, keyBarItems: bar("keyBarItems"), keyBarCustomItems: bar("keyBarCustomItems"), keyBarOwnKeys: bar("keyBarOwnKeys") };
       stored.current = { ...stored.current, ...taken };
       advance({ ...held.current, ...taken });
     };
@@ -1103,8 +1136,8 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const resolvedTheme: ResolvedTheme = settings.theme === "system" ? (systemDark ? "dark" : "light") : settings.theme;
 
   const resolvedEntry = drawnTheme(settings, resolvedTheme);
-  const customKey = JSON.stringify(settings.customThemes);
-  useEffect(() => saveBootRows(sanitizeCustomThemes(JSON.parse(customKey))), [customKey]);
+  const customKey = useMemo(() => JSON.stringify(settings.customThemes), [settings.customThemes]);
+  useEffect(() => saveBootRows(sanitizeCustomThemes(settings.customThemes)), [customKey]);
 
   const [browserLanguages, setBrowserLanguages] = useState<readonly string[]>(() => (typeof navigator !== "undefined" ? navigator.languages : []));
   useEffect(() => {
@@ -1112,7 +1145,16 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     window.addEventListener("languagechange", onChange);
     return () => window.removeEventListener("languagechange", onChange);
   }, []);
-  const resolvedLanguage = resolveLanguage(settings.language, browserLanguages);
+  const wantedLanguage = resolveLanguage(settings.language, browserLanguages);
+  // another language shows once its dictionary is in, never as a frame of English first; one that cannot be fetched
+  // leaves the page in the language it shows (choosing it again tries again)
+  const [resolvedLanguage, setResolvedLanguage] = useState<Language>(() => languageLoaded(wantedLanguage) ? wantedLanguage : "en");
+  useEffect(() => {
+    if (wantedLanguage === resolvedLanguage) return;
+    let current = true;
+    loadLanguage(wantedLanguage).then(() => { if (current) setResolvedLanguage(wantedLanguage); }, () => undefined);
+    return () => { current = false; };
+  }, [wantedLanguage, resolvedLanguage]);
   // helpers outside React read this during the same render, so it is set before the children render
   setCurrentLanguage(resolvedLanguage);
 
@@ -1149,13 +1191,20 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo(() => ({ settings, resolvedTheme, resolvedEntry, resolvedLanguage, own, watch, update }), [settings, resolvedTheme, resolvedEntry, resolvedLanguage, own, watch, update]);
-  return createElement(SettingsContext.Provider, { value }, children);
+  return createElement(SettingsRefContext.Provider, { value: held }, createElement(SettingsContext.Provider, { value }, children));
 }
 
 export function useSettings(): SettingsContextValue {
   const value = useContext(SettingsContext);
   if (value === null) throw new Error("useSettings needs a SettingsProvider above it");
   return value;
+}
+
+const DEFAULT_SETTINGS_REF: Readonly<{ current: Settings }> = { current: DEFAULT_SETTINGS };
+
+/** Stable ref to the latest Settings (for event handlers that do not need to re-render when unrelated settings change). */
+export function useSettingsRef(): Readonly<{ current: Settings }> {
+  return useContext(SettingsRefContext) ?? DEFAULT_SETTINGS_REF;
 }
 
 export const PANE_VIEW_KEY_PREFIX = "ovis:view:";

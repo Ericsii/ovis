@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { testTerminal, type TestTerminal } from "./ghostty/testTerminal.test-support.ts";
 import { FrameGate } from "./inputRow.ts";
-import { createSecretScreen } from "./secretScreen.ts";
+import { createSecretScreen, throttledReads } from "./secretScreen.ts";
 
 const parse = (term: TestTerminal, data: string): Promise<void> => new Promise((resolve) => term.write(data, resolve));
 
@@ -109,6 +109,34 @@ describe("read off libghostty's screen", () => {
       expect(await output("\x1b[H\x1b[2J")).toBe(GIT);
       expect(await output(frame(80, ["", ""], [0, 0]))).toBe(GIT);
       expect(await output(frame(80, ["Done", ""], [1, 0]))).toBeNull();
+    } finally { term.dispose(); }
+  });
+
+  test("a resize reflow dismisses a prompt the program printed past, the last screen of a program that does not redraw", async () => {
+    const term = await attached(80);
+    const screen = createSecretScreen(term, () => true);
+    const gate = new FrameGate();
+    const output = async (bytes: string): Promise<string | null> => {
+      const stamp = gate.enqueue(bytes, true);
+      await parse(term, bytes);
+      gate.settle(stamp, true);
+      return screen.read("a", gate.canDismissPrompt(stamp, "terminal") || (gate.reflowing && "reflow"));
+    };
+    const reflow = (rows: string[], cursor: [number, number]): Promise<string | null> => {
+      gate.resized();
+      gate.reflowed();
+      return output(frame(80, rows, cursor));
+    };
+    try {
+      expect(await output(frame(80, [GIT, ""], [0, GIT.length]))).toBe(GIT);
+      // control: a reflow that only moved the cursor off the prompt, or drew nothing, proves no answer
+      expect(await reflow([GIT, "", ""], [1, 0])).toBe(GIT);
+      expect(await reflow(["", "", ""], [0, 0])).toBe(GIT);
+      expect(await reflow([GIT, "Cancelled>", ""], [1, 10])).toBeNull();
+      // sudo's pwfeedback stars stay on the prompt's row once the program printed below it
+      const SUDO = "[sudo] password for alice:";
+      expect(await output(frame(80, [`${SUDO} ***`, ""], [0, 30]))).toBe(SUDO);
+      expect(await reflow([`${SUDO} ***`, "Cancelled>", ""], [1, 10])).toBeNull();
     } finally { term.dispose(); }
   });
 
@@ -397,6 +425,93 @@ describe("read off libghostty's screen", () => {
       await parse(term, `\x1b[?40h\x1b[?3h$ git push\r\n${long} `);
       expect(screen.read("a")).toBe(long);
     } finally { term.dispose(); }
+  });
+
+  test("a herdr-core flood is read a few times, and a key typed under a prompt that came within the gap still finds it", async () => {
+    const term = await terminal(80, 10, 100);
+    const screen = createSecretScreen(term, () => true);
+    let at = 0;
+    const due = new Map<number, { at: number; run: () => void }>();
+    let ids = 0;
+    const timers = {
+      now: () => at,
+      setTimeout: (run: () => void, ms: number) => { due.set(++ids, { at: at + ms, run }); return ids; },
+      clearTimeout: (id: unknown) => { due.delete(id as number); },
+    };
+    const advance = (ms: number): void => {
+      at += ms;
+      for (const [id, task] of [...due]) if (task.at <= at) { due.delete(id); task.run(); }
+    };
+    const reads = throttledReads(50, timers);
+    let count = 0;
+    let secret = null as string | null;
+    const read = (): void => reads.read(() => { count++; secret = screen.read("a"); });
+    try {
+      for (let line = 0; line < 2000; line++) {
+        await parse(term, `${line}\r\n`);
+        read();
+        advance(0.1);
+      }
+      // the first chunk read at once, then one read per 50 ms of the 200 ms flood
+      expect(count).toBeLessThanOrEqual(5);
+      advance(50);
+      const flood = count;
+      await parse(term, `$ git push\r\n${GIT} `);
+      read();
+      expect(count).toBe(flood);
+      expect(secret).toBeNull();
+      // a key typed now: whatever judges it reads the screen first
+      reads.now();
+      expect(count).toBe(flood + 1);
+      expect(secret).toBe(GIT);
+      // the answer, printed within the gap that read began: read when the gap ends
+      advance(10);
+      await parse(term, "\r\nworking\r\n");
+      read();
+      expect(count).toBe(flood + 1);
+      expect(secret).toBe(GIT);
+      // nobody typed: the gap's last read runs when it ends, on the screen parsed by then
+      advance(50);
+      expect(count).toBe(flood + 2);
+      expect(secret).toBeNull();
+    } finally { term.dispose(); }
+  });
+
+  test("once a prompt is seen every screen is read: a prompt asked again after a clear is not taken as answered", async () => {
+    const each = await attached(80);
+    const gated = await attached(80);
+    const perChunk = createSecretScreen(each, () => true);
+    const screen = createSecretScreen(gated, () => true);
+    let at = 0;
+    const due = new Map<number, { at: number; run: () => void }>();
+    let ids = 0;
+    const reads = throttledReads(50, {
+      now: () => at,
+      setTimeout: (run: () => void, ms: number) => { due.set(++ids, { at: at + ms, run }); return ids; },
+      clearTimeout: (id: unknown) => { due.delete(id as number); },
+    });
+    let secret = null as string | null;
+    // the mount's rule: throttled only while no prompt is seen
+    const read = (): void => {
+      if (screen.idle()) reads.read(() => { secret = screen.read("a"); });
+      else { reads.now(); secret = screen.read("a"); }
+    };
+    try {
+      // asked with the cursor on the prompt, answered, the screen cleared, and asked again below a prompt printed with its
+      // line break, all within one gap
+      let expected = null as string | null;
+      for (const step of ["$ ./ask\r\nPassword: ", "\r\n", "\x1b[2J\x1b[H", "Password:\r\n"]) {
+        await parse(each, step);
+        await parse(gated, step);
+        expected = perChunk.read("a");
+        read();
+        at += 1;
+      }
+      // a key typed now is judged on what reading every chunk says: the new asking, not the answered one
+      reads.now();
+      expect(expected).toBe("Password:");
+      expect(secret).toBe(expected);
+    } finally { each.dispose(); gated.dispose(); }
   });
 
   test("a pane whose cursor is not known keeps its prompt while it is the last text", async () => {

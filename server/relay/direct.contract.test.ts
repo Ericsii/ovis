@@ -12,6 +12,8 @@ import type { Access } from "../access.ts";
 import { handleDeviceRequest } from "../devices.ts";
 import type { DeviceStore } from "../devices.ts";
 import { admissionDrops, directPeerAllowed, DirectCarrier, rankLanAddresses, tailnetAddresses } from "./direct.ts";
+import type { DirectCarrierOptions } from "./direct.ts";
+import type { DirectFirewall } from "../../shared/protocol.ts";
 import { openGate } from "./direct-gate.ts";
 import type { NetworkInterfaceInfo } from "node:os";
 import { loadRelayIdentity } from "./identity.ts";
@@ -23,11 +25,12 @@ import { startBunRelay } from "../../relay/bun.ts";
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
 
-async function directFixture(clock?: TestClock, minSupportedClient?: string) {
+async function directFixture(clock?: TestClock, minSupportedClient?: string, firewall?: DirectCarrierOptions["firewall"]) {
   const fixture = relayFixture();
   const identity = loadRelayIdentity(fixture.stateDir);
   const direct = new DirectCarrier({ identity, services: fixture.app.context.services, port: fixture.app.port,
-    addresses: () => ["127.0.0.1"], preferredPort: 0, peerAllowed: () => true, ...(clock ? { clock } : {}), ...(minSupportedClient ? { minSupportedClient } : {}) });
+    addresses: () => ["127.0.0.1"], preferredPort: 0, peerAllowed: () => true, ...(clock ? { clock } : {}), ...(minSupportedClient ? { minSupportedClient } : {}),
+    ...(firewall ? { firewall } : {}) });
   await direct.start();
   cleanup.push(() => fixture.close(), () => direct.stop());
   const offer: RelayOffer = { v: 1, server_id: identity.server_id, server_public_key: identity.public_key, relay: "wss://relay.ovis.example" };
@@ -65,6 +68,23 @@ describe("direct carrier", () => {
     expect(direct.sessions).toBe(1);
   });
 
+  it("names what the PC's firewall does to the port it listens on, until a device comes in directly from the home network", async () => {
+    const answer = deferred<DirectFirewall | null>();
+    const asked: number[] = [];
+    const { fixture, direct, offer, url } = await directFixture(undefined, undefined, (port) => { asked.push(port); return answer.promise; });
+    expect(asked).toEqual([direct.port!]);
+    expect(direct.firewall).toBeUndefined();
+    const blocked: DirectFirewall = { state: "blocked", port: direct.port!, command: `sudo firewall-cmd --permanent --add-port=${direct.port}/tcp && sudo firewall-cmd --reload` };
+    answer.resolve(blocked);
+    await answer.promise;
+    expect(direct.firewall).toEqual(blocked);
+    // a firewall that let a phone on the home network in is no firewall in its way
+    const device = await relayDevice(fixture);
+    const channel = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), socket: () => new WebSocket(url()) }));
+    cleanup.push(() => channel.close());
+    expect(direct.firewall).toBeUndefined();
+  });
+
   it("names the oldest client it supports in its WELCOME, as the relay link does", async () => {
     const { fixture, offer, url } = await directFixture();
     const device = await relayDevice(fixture);
@@ -97,8 +117,8 @@ describe("direct carrier", () => {
     cleanup.push(() => channel.close());
     // When the PC removes the device
     fixture.app.context.services.devices.revoke(device.id);
-    // Then the direct session ends, and the device is not let in again
-    await bounded(closed.promise);
+    // Then the client receives the reason, and the device is not let in again.
+    expect(await bounded(closed.promise)).toMatchObject({ code: "auth_revoked" });
     const again = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), socket: () => new WebSocket(url()) })).catch((caught: unknown) => caught);
     expect(again).toBeInstanceOf(MuxProtocolError);
     expect((again as MuxProtocolError).code).toBe("auth_failed");

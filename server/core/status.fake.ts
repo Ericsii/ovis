@@ -4,7 +4,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { AgentStatus, HerdrPane } from "../../shared/protocol.ts";
+import type { AgentStatus, HerdrPane, TabInfo } from "../../shared/protocol.ts";
 import * as collector from "../collector.ts";
 import * as conversation from "../conversation.ts";
 import * as herdr from "../herdr/client.ts";
@@ -13,7 +13,7 @@ import { PendingInputs } from "../pending-input.ts";
 import type { AlertTiming } from "../push.ts";
 import { connectionData, type Client } from "./connections.ts";
 
-type Handlers = { onStatus: collector.StatusCollectorHandlers["onStatus"]; onBaseline: (panes: readonly unknown[], newer?: ReadonlySet<string>, askedAt?: number) => void; onReconciled: (panes: readonly HerdrPane[]) => void; onResync: NonNullable<collector.StatusCollectorHandlers["onResync"]>; onPaneEnded: (paneId: string) => void; onPaneClosed: (paneId: string) => void; onPaneMoved: (from: string, to: string, status?: AgentStatus) => void; onHolderLost: () => void; herdrLive?: { identity: () => string | null; onChange: (identity: string | null) => void } };
+type Handlers = { onStatus: collector.StatusCollectorHandlers["onStatus"]; onBaseline: (panes: readonly unknown[], newer?: ReadonlySet<string>, askedAt?: number, created?: ReadonlyMap<string, AgentStatus>, tabs?: readonly Pick<TabInfo, "tab_id" | "workspace_id" | "label" | "number">[]) => void; onReconciled: (panes: readonly HerdrPane[]) => void; onResync: NonNullable<collector.StatusCollectorHandlers["onResync"]>; onPaneEnded: (paneId: string) => void; onPaneClosed: (paneId: string) => void; onPaneMoved: (from: string, to: string, status?: AgentStatus) => void; onHolderLost: () => void; herdrLive?: { identity: () => string | null; onChange: (identity: string | null) => void } };
 export let handlers: Handlers;
 export let collectorSnapshot: () => Promise<{ panes: HerdrPane[] }>;
 export const originalCollector = collector.startStatusCollector;
@@ -85,7 +85,7 @@ export function hub<Owner = unknown, Lease = unknown>(path = transcript, queued?
     spyOn(conversation, "claudePanePid").mockResolvedValue(null as never),
     spyOn(conversation, "stoppedAgentJob").mockResolvedValue(false),
   );
-  const frames: { type: string; agent_status?: string; background_tasks?: number; background_wait?: boolean }[] = [];
+  const frames: { type: string; agent_status?: string; background_tasks?: number; background_wait?: boolean; turn_failed?: boolean }[] = [];
   const client: Client = { data: connectionData({ deviceId: undefined, readOnly: false }), readyState: WebSocket.OPEN, getBufferedAmount: () => 0, send: (encoded: string) => { frames.push(JSON.parse(encoded)); return 1; }, close: () => {} };
   /** the connections whose page is in use (visible and focused): none until a test adds the client */
   const present = new Set<Client>();
@@ -131,6 +131,7 @@ export function hub<Owner = unknown, Lease = unknown>(path = transcript, queued?
       const frame = frames.filter((seen) => seen.type === "pane-status").at(-1);
       return { status: frame?.agent_status, tasks: frame?.background_tasks ?? 0, bg: frame?.background_wait === true };
     },
+    lastFailed: () => frames.filter((seen) => seen.type === "pane-status").at(-1)?.turn_failed === true,
     poll: () => status.claudeAgents.poll(),
     settle: async () => { await Promise.all(lookups); await Promise.all(polls); },
   };

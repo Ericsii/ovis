@@ -1,5 +1,4 @@
 import "./RelayShell.css";
-import { ShellDeviceSigninNotice } from "./DeviceSigninNotice.tsx";
 
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -19,8 +18,6 @@ import { SHEET_QUERY, useSheetSwipe } from "../lib/sheets.ts";
 import { nativeModalOver, useFocusTrap } from "../lib/useFocusTrap.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
 import { checkNetwork, useOffline } from "../lib/useOffline.ts";
-import { AccountJoinRequests } from "./AccountJoinRequests.tsx";
-import { AccountDeviceApproval } from "./PcDeviceApproval.tsx";
 import { AccountSignIn } from "./AccountPcs.tsx";
 import { AddPcSheet } from "./AddPcSheet.tsx";
 import { AccountlessRelayPanel, AccountRelayPanel, AddPcTabs, type CheckedPc, type CodeWays, type ConnectWay, MyPcs, OfflineLine, savedWayTag, SHELL, SignedOutRelayPanel, usePhoneSaved } from "./ConnectStart.tsx";
@@ -29,7 +26,6 @@ import { KeyId } from "./KeyId.tsx";
 import { NoPcOnline } from "./NoPcOnline.tsx";
 import { EnrollmentStatus } from "./EnrollmentStatus.tsx";
 import { ADD_PC_FROM_KEY } from "./MachineSidebar.tsx";
-import { JoinedNotice } from "./JoinedNotice.tsx";
 import { canScanQr, OpenState, OtherWayButton, scanQr, useAddressOpen, useConnectScreen } from "./RelayAddPc.tsx";
 import { INSTALLER_COMMAND, PcApprovalWait, type PlainReason, PLUGIN_COMMANDS, RelayShellCardContent, TypedDigits } from "./RelayShellScreens.tsx";
 import { RelayStepFrame, type RelayStepBack } from "./RelayStepFrame.tsx";
@@ -61,7 +57,6 @@ export interface RelayShellProps {
   onSignInAgain?: (provider: AccountProvider) => void;
   sheetJoin?: { mode: "new" | "join"; server_id: string } | null;
   /** that sheet's typed comparison, for a PC that shows no number: the same request goes on as a join, with this device's digits */
-  onJoinInstead?: () => void;
   /** that join is the one a sign-in's launch asked by itself (#16): it waits on one plain screen, not the sheet */
   launchJoin?: boolean;
   /** Check again over My PCs when none of the account's PCs is on (`waitPc`): the sign-in's launch once more */
@@ -71,11 +66,11 @@ export interface RelayShellProps {
   onAskAgain?: () => void;
   accountProviders?: readonly AccountProvider[];
   onCodeStart: () => void; onCodeSubmit: (code: string) => void; onCodeMatch: () => void;
-  /** the front page was opened on My PCs (`/#add`: a PC page's More → Connect a PC), whatever the account's state */
+  /** the front page was opened on Add PC (`/#add`: a PC page's Add PC or More → Connect a PC), whatever the account's state */
   addEntry?: boolean;
 }
 
-/** The field a code is typed in, kept in the input itself (src/AGENTS.md: secret input stays in the DOM). */
+/** The field a code is typed in, kept in the input itself: secret input stays in the DOM, never in React state, a draft, a queue or a retry. */
 export function CodeEntry({ failure, looking = false, onSubmit, back, titleTag: Title = "h1", titleId, formId, omitHeading = false }: { readonly failure: TypedCodeFailure | null; readonly looking?: boolean | undefined; readonly onSubmit: (code: string) => void; readonly back?: ReactNode; readonly titleTag?: "h1" | "h2" | undefined; readonly titleId?: string | undefined; readonly formId?: string | undefined; readonly omitHeading?: boolean | undefined }) {
   const t = useT(), id = useId(), label = t("Code from the PC");
   const submit = (event: FormEvent<HTMLFormElement>): void => {
@@ -169,7 +164,7 @@ export function ReadyCheckpoint({ open, cancel, state, retry }: { readonly open:
 }
 
 export function RelayShell(props: RelayShellProps) {
-  const { state, pcStatus, onRefreshAccount, scoped, onPair, onRetry, onCancel, onBack, onMatch, onCodeStart, onCodeSubmit, onCodeMatch, onOpenPc, onSignIn, sheetJoin = null, onJoinInstead, accountProviders } = props;
+  const { state, pcStatus, onRefreshAccount, scoped, onPair, onRetry, onCancel, onBack, onMatch, onCodeStart, onCodeSubmit, onCodeMatch, onOpenPc, onSignIn, sheetJoin = null, accountProviders } = props;
   const t = useT();
   const [cachedAccount, setCachedAccount] = useState<AccountView | null>(null);
   // a notice on this page confirmed or removed one of the account's PCs: My PCs reads them again at once
@@ -189,17 +184,19 @@ export function RelayShell(props: RelayShellProps) {
   const [addOpen, setAddOpen] = useState(props.addEntry === true);
   // the PC page whose More opened My PCs, read once as it opens: a mark left by an earlier one never sends Back elsewhere
   const [addFrom] = useState(() => props.addEntry === true ? takeAddFrom() : null);
-  // Add PC opened over My PCs (its Add PC, or the plain screen's Other ways to connect): its Back comes back to the list
-  const [addView, setAddView] = useState(false);
+  // Add PC opened over My PCs (its Add PC, or the plain screen's Other ways to connect): its Back comes back to the list.
+  // A PC page's Add PC (`/#add`) opens it at once, and its Back goes back to that PC: the sidebar there lists every PC
+  const [addView, setAddView] = useState(props.addEntry === true);
   // a sign-out found while the pairing dialog is open closes it: a later sign-in opens no stale dialog
   if (addingPc && signedOut && front) setAddingPc(false);
   // Add a PC's tab, kept here so leaving the relay tab can end a code it looks up
   const [addTab, setAddTab] = useState<ConnectWay>("relay");
-  // a sign-in made on Add PC lands on My PCs, where the account's PCs now are, and Add a PC on its relay tab
+  // a sign-in made on Add PC lands on My PCs, where the account's PCs now are, and Add a PC on its relay tab; Add PC opened
+  // from a PC's page stays (that PC's sidebar lists the account's PCs), its Back going back there
   const [accountKind, setAccountKind] = useState(account?.kind);
   if (account?.kind !== accountKind) {
     setAccountKind(account?.kind);
-    if (account?.kind === "signed-in" && (accountKind === "signed-out" || accountKind === "signing-in")) { setAddView(false); setAddTab("relay"); }
+    if (account?.kind === "signed-in" && (accountKind === "signed-out" || accountKind === "signing-in")) { if (!addOpen) setAddView(false); setAddTab("relay"); }
   }
   // My PCs opened by a PC's More (`/#add`) gives way to a screen of its own (a pairing, a failure); a code typed from its
   // Add PC comes back to it
@@ -278,11 +275,18 @@ export function RelayShell(props: RelayShellProps) {
   // focus moves only when the person opens or leaves it (`addFocus`, `listFocus`), never when a resize shows it again
   const [addFocus, setAddFocus] = useState(0);
   const [listFocus, setListFocus] = useState(0);
-  const closeAdd = (): void => { endCode(); setAddView(false); setListFocus((count) => count + 1); };
+  const closeAdd = (): void => {
+    endCode();
+    setAddView(false);
+    if (addOpen) { setAddOpen(false); leaveAddEntry(addFrom); return; }
+    setListFocus((count) => count + 1);
+  };
   const addOver = listed && !desk && addView;
+  // opened by its address (`/#add`), that entry is its step: Back leaves it for the PC page it came from
+  const addStep = addOver && !addOpen;
   const [addHeld, setAddHeld] = useState(false);
-  if (addOver && !addHeld && !addingPc) setAddHeld(true);
-  if (!addOver && addHeld) setAddHeld(false);
+  if (addStep && !addHeld && !addingPc) setAddHeld(true);
+  if (!addStep && addHeld) setAddHeld(false);
   useSheetHistory(addHeld, closeAdd);
   const signIn = signedOut && onSignIn ? (
     <AccountSignIn onSignIn={(provider) => { endCode(); onSignIn(provider); }} error={account.kind === "signed-out" ? account.error : null} notice={account.kind === "signed-out" ? (account.notice ?? null) : null}
@@ -337,8 +341,7 @@ export function RelayShell(props: RelayShellProps) {
       <main className={frontClass(myPcsShown)} data-relay-state={stateName} data-account-state={account.kind}>
         {/* one wrapper whether the dialog is open or not: swapping it in would remount the page, losing the control that opened it before its focus trap records it */}
         <div className="relay-shell account-centered relay-shell-signin" inert={addingPc || undefined}>
-          <ShellDeviceSigninNotice />
-          {frontView(<>{noneOnline}<JoinedNotice /><AccountDeviceApproval /><AccountJoinRequests /><UnconfirmedPcNotices onSignInAgain={props.onSignInAgain ?? onSignIn} />{directoryError}</>, true)}
+          {frontView(<>{noneOnline}<UnconfirmedPcNotices onSignInAgain={props.onSignInAgain ?? onSignIn} />{directoryError}</>, true)}
           {!myPcsShown && directoryError}
         </div>
         {addingPc && (
@@ -392,7 +395,7 @@ export function RelayShell(props: RelayShellProps) {
     const joining: MyPc = { server_id: sheetJoin.server_id, name: pc, state: "needs-approval", last_seen_at: null, added_at: null, listed: true, paired: false, linked: false };
     return (
       <main className="relay-shell-screen relay-add-screen" data-relay-state={stateName}>
-        <AddPcSheet mode={sheetJoin.mode} pc={joining} state={state} onJoin={() => {}} onPair={onPair} onMatch={onMatch} onRetry={onRetry} {...(onOpenPc ? { onOpenPc } : {})} onCancel={onCancel} onClose={onBack} {...(sheetJoin.mode === "new" && onJoinInstead ? { onAskToJoin: onJoinInstead } : {})} />
+        <AddPcSheet mode={sheetJoin.mode} pc={joining} state={state} onJoin={() => {}} onPair={onPair} onMatch={onMatch} onRetry={onRetry} {...(onOpenPc ? { onOpenPc } : {})} onCancel={onCancel} onClose={onBack} />
       </main>
     );
   }

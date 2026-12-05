@@ -5,8 +5,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { machinePath } from "../../shared/machines.ts";
 import { apiFetch } from "./api-request-id.ts";
-import { useHostsBrowser } from "./desktopBrowser.ts";
+import { useRunsBrowser } from "./desktopBrowser.ts";
 import type { MachineSessionRegistry } from "./machineSession.ts";
+import { useSettings } from "./settings.ts";
 import type { ChromeDownloadState } from "../../shared/protocol.ts";
 
 const SERVER_BROWSER_CHROME = "/api/browser/chrome";
@@ -18,6 +19,9 @@ import type { WebSocketLike } from "./transport.ts";
 
 /** how often the tabs and each card's picture are read again while they show */
 export const SERVER_BROWSER_POLL_MS = 4000;
+/** slower poll interval once a PC reports its built-in server browser is turned off */
+export const SERVER_BROWSER_DISABLED_POLL_MS = 60_000;
+const NO_SERVER_BROWSER = Symbol("no_server_browser");
 
 export interface ServerBrowserTab {
   id: string;
@@ -40,6 +44,15 @@ export function serverBrowserTabs(value: unknown): ServerBrowserTab[] | null {
     const id = text(tab["id"]);
     return id === null || !/^[A-Za-z0-9_-]{1,64}$/.test(id) ? [] : [{ id, title: text(tab["title"]) ?? "", address: text(tab["address"]) ?? "", owner: text(tab["owner"]), agent: text(tab["agent"]) }];
   });
+}
+
+/**
+ * The person's own browser the tabs are in, as the PC names it in the same answer, while its agents use that one
+ * (shared/browser-own.ts); null for the Ovis browser, and from a server that names none.
+ */
+export function serverBrowserName(value: unknown): string | null {
+  const name = typeof value === "object" && value !== null ? text((value as { browser?: unknown }).browser) : null;
+  return name === "" ? null : name;
 }
 
 /** a file an agent's tab downloaded, kept on that PC (server/browser-host/host.ts ServerBrowserResult) */
@@ -68,32 +81,82 @@ export function serverBrowserResults(value: unknown): ServerBrowserResult[] | nu
 export interface ServerBrowserState {
   tabs: ServerBrowserTab[];
   results: ServerBrowserResult[];
+  /** the person's own browser those tabs are in (serverBrowserName) */
+  browser: string | null;
 }
 
 /** the agents' tabs of `candidate`'s own browser and what they downloaded, while it runs one with its setting on; null otherwise or while not asked */
 export function useServerBrowserTabs(candidate: string | null, sessions?: MachineSessionRegistry): ServerBrowserState | null {
-  // asked only of a PC that says it runs one, once it has said so
-  const hosts = useHostsBrowser(candidate, sessions);
+  // asked only of a PC that says it runs one with its setting on, once it has said so: one turned off is asked nothing
+  const hosts = useRunsBrowser(candidate, sessions);
   const machineId = hosts ? candidate : null;
-  const [state, setState] = useState<ServerBrowserState | null>(null);
+  // kept with the PC it was read from: another PC's tabs are never shown as this one's, not even for the render before the effect
+  const [kept, setKept] = useState<{ machineId: string | null; state: ServerBrowserState | null }>({ machineId: null, state: null });
+  const setState = useCallback((state: ServerBrowserState | null) => setKept({ machineId, state }), [machineId]);
+  const readNow = useRef<(() => void) | null>(null);
   useEffect(() => {
     setState(null);
     if (machineId === null) return;
     let alive = true;
-    const read = () => {
-      if (document.visibilityState === "hidden") return;
-      const get = <T,>(path: string, parse: (value: unknown) => T | null) => apiFetch(machinePath(machineId, path), { cache: "no-store" })
-        .then(async (answer) => answer.ok ? parse(await answer.json()) : null);
-      // a read that did not reach the PC keeps what is shown; only the PC's answer (none, or a list) changes it
-      void Promise.all([get("browser/tabs", serverBrowserTabs), get("browser/results", serverBrowserResults)])
-        .then(([tabs, results]) => { if (alive) setState(tabs === null ? null : { tabs, results: results ?? [] }); }, () => {});
+    // one timer, set as each read starts, so a read that never settles does not stop the next ones
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // reads may overlap on a slow link: an answer is shown unless a newer read has answered already
+    let asked = 0, shown = 0;
+    // the PC said its browser is turned off: asked again only once a minute
+    let off = false;
+    const wait = () => {
+      clearTimeout(timer);
+      timer = setTimeout(read, off ? SERVER_BROWSER_DISABLED_POLL_MS : SERVER_BROWSER_POLL_MS);
     };
+    const read = () => {
+      clearTimeout(timer);
+      if (!alive || document.visibilityState === "hidden") return;
+      const ask = ++asked;
+      wait();
+      const get = <T,>(path: string, parse: (value: unknown) => T | null) => apiFetch(machinePath(machineId, path), { cache: "no-store" })
+        .then(async (answer): Promise<T | null | typeof NO_SERVER_BROWSER> => {
+          if (answer.ok) return parse(await answer.json());
+          // Always drain or cancel unread error bodies so Chromium releases the Mojo DataPipe FD.
+          let code: unknown = null;
+          try {
+            const err = await answer.json() as { error?: { code?: unknown } };
+            code = err?.error?.code ?? null;
+          } catch {
+            try { await answer.body?.cancel(); } catch {}
+          }
+          if (answer.status === 404 && code === "no_server_browser") return NO_SERVER_BROWSER;
+          return null;
+        });
+      // a read that did not reach the PC keeps what is shown; only the PC's answer (none, or a list) changes it
+      const listed = (value: unknown) => { const tabs = serverBrowserTabs(value); return tabs === null ? null : { tabs, browser: serverBrowserName(value) }; };
+      void Promise.all([get("browser/tabs", listed), get("browser/results", serverBrowserResults)])
+        .then(([tabs, results]) => {
+          if (!alive || ask < shown) return;
+          shown = ask;
+          const wasOff = off;
+          if (tabs === NO_SERVER_BROWSER || results === NO_SERVER_BROWSER) {
+            off = true;
+            setState(null);
+          } else {
+            off = false;
+            setState(tabs === null ? null : { ...tabs, results: results ?? [] });
+          }
+          if (off !== wasOff) wait();
+        }, () => {});
+    };
+    readNow.current = read;
     read();
-    const timer = setInterval(read, SERVER_BROWSER_POLL_MS);
     document.addEventListener("visibilitychange", read);
-    return () => { alive = false; clearInterval(timer); document.removeEventListener("visibilitychange", read); };
-  }, [machineId]);
-  return state;
+    return () => { alive = false; readNow.current = null; clearTimeout(timer); document.removeEventListener("visibilitychange", read); };
+  }, [machineId, setState]);
+  // the browser turned on here is asked for at once, not after the slower wait of one turned off
+  const { settings: { builtInBrowser } } = useSettings();
+  const wasOn = useRef(builtInBrowser);
+  useEffect(() => {
+    if (builtInBrowser && !wasOn.current) readNow.current?.();
+    wasOn.current = builtInBrowser;
+  }, [builtInBrowser]);
+  return kept.machineId === machineId ? kept.state : null;
 }
 
 /**
@@ -118,15 +181,15 @@ export async function downloadServerBrowserResult(machineId: string, result: Ser
 }
 
 /**
- * The selected PC's own browser as this page shows it (`machineId`, null in the inbox): beside the pane on a `wide`
+ * The selected PC's own browser as this page shows it (`machineId`, null when no PC is selected): beside the pane on a `wide`
  * window, else from More (`offered`) as a sheet of its tabs and the one opened from it over the whole screen (`sheet`).
  * Its tabs are read (`useServerBrowserTabs`) only while one of those can show; `live` is the tab shown large, while that
  * PC still lists it.
  */
 export function useServerBrowserPanel(machineId: string | null, wide: boolean, sessions?: MachineSessionRegistry) {
-  const hosts = useHostsBrowser(machineId, sessions);
+  const hosts = useRunsBrowser(machineId, sessions);
   const [opened, setOpened] = useState<"cards" | "live" | null>(null);
-  // a sheet is one PC's on a narrow window: another PC, a wide window or the inbox puts it away
+  // a sheet is one PC's on a narrow window: another PC or a wide window puts it away
   useEffect(() => { setOpened(null); }, [machineId, wide]);
   const state = useServerBrowserTabs(machineId !== null && (wide || opened !== null) ? machineId : null, sessions);
   const tabs = state?.tabs ?? null;
@@ -141,14 +204,29 @@ export function useServerBrowserPanel(machineId: string | null, wide: boolean, s
   const openSheet = useCallback(() => setOpened("cards"), []);
   // the tab opened from the sheet, or the sheet itself, also while its list is on its way or once that tab is gone
   const sheet = wide || machineId === null || opened === null ? null : opened === "live" && live !== null ? "live" : "cards";
-  return { tabs, results: state?.results ?? [], live, open, close, offered: hosts && !wide && machineId !== null, sheet, openSheet };
+  return { tabs, results: state?.results ?? [], browser: state?.browser ?? null, live, open, close, offered: hosts && !wide && machineId !== null, sheet, openSheet };
+}
+
+/** how long a PC has to bring a window forward: a browser that hangs answers nothing, and the card's button waits for the answer */
+const SHOW_TAB_DEADLINE_MS = 8000;
+
+/**
+ * Brings an agent's window in the person's own browser to the front on that PC; false when the PC did not (the window
+ * is gone, a device that only watches) or did not answer in time.
+ */
+export async function showServerBrowserTab(machineId: string, id: string): Promise<boolean> {
+  try {
+    return (await apiFetch(machinePath(machineId, `browser/tabs/${id}/front`), { method: "POST", headers: { "x-herdr-machine": "1" }, signal: AbortSignal.timeout(SHOW_TAB_DEADLINE_MS) })).ok;
+  } catch {
+    return false;
+  }
 }
 
 /** a still picture of one of those tabs as a data URL, kept nowhere; null when the server has none */
 export async function serverBrowserPicture(machineId: string, id: string): Promise<string | null> {
   try {
     const answer = await apiFetch(machinePath(machineId, `browser/tabs/${id}/picture`), { cache: "no-store" });
-    if (!answer.ok || answer.headers.get("content-type") !== "image/jpeg") return null;
+    if (!answer.ok || answer.headers.get("content-type") !== "image/jpeg") { void answer.body?.cancel().catch(() => {}); return null; }
     const bytes = new Uint8Array(await answer.arrayBuffer());
     let binary = "";
     for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));

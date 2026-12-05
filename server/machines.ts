@@ -2349,7 +2349,7 @@ export class MachineManager {
         if (admitted) {
           runtime.machine.snapshot = snapshot;
           runtime.finishes.hold(snapshot.finish_epoch, snapshot.order_epoch);
-          this.push.seed(forAlerts(snapshot.panes), runtime.machine.id, runtime.machine.name, pcServerId(runtime.machine));
+          this.push.seed(forAlerts(snapshot.panes), runtime.machine.id, runtime.machine.name, pcServerId(runtime.machine), { tabs: snapshot.tabs });
           this.emit();
         }
       }
@@ -2587,7 +2587,7 @@ export class MachineManager {
     if (settled) runtime.finishes.settle(snapshot); else runtime.finishes.hold(snapshot.finish_epoch, server);
     this.saveSoon();
     // A refresh that did not race the observer can recover status changes it missed while disconnected.
-    this.push.seed(forAlerts(snapshot.panes), runtime.machine.id, runtime.machine.name, pcServerId(runtime.machine), { reconcileDeferrals: settled });
+    this.push.seed(forAlerts(snapshot.panes), runtime.machine.id, runtime.machine.name, pcServerId(runtime.machine), { reconcileDeferrals: settled, tabs: snapshot.tabs });
   }
   private proved(runtime: Runtime, boot: string): void {
     runtime.machine.source_boot_id = boot;
@@ -3083,14 +3083,14 @@ export class MachineManager {
 }
 
 export function paneAfterStatus(p: HerdrPane, message: Extract<ServerMessage, { type: "pane-status" }>): HerdrPane {
-  const { background_tasks: before, background_wait: _waited, plan: planBefore, context: contextBefore, finish_id: _finish, copilot_processing: processing, fap_working: _hint, core_status_time: oldTime, ...pane } = p;
+  const { background_tasks: before, background_wait: _waited, turn_failed: _failed, plan: planBefore, context: contextBefore, finish_id: _finish, copilot_processing: processing, fap_working: _hint, core_status_time: oldTime, ...pane } = p;
   const tasks = message.background_tasks === undefined ? before : message.background_tasks > 0 ? message.background_tasks : undefined;
   const plan = message.plan === undefined ? planBefore : message.plan ?? undefined;
   const context = message.context === undefined ? contextBefore : message.context ?? undefined;
   const started = message.agent_status === "working" && p.agent_status !== "working";
   const sample = started && processing === false ? undefined : processing;
   const time = message.core_status_time ?? (message.agent_status === p.agent_status ? oldTime : undefined);
-  return { ...pane, agent_status: message.agent_status, ...(time ? { core_status_time: time } : {}), ...(message.fap_working && { fap_working: true }), ...(sample === undefined ? {} : { copilot_processing: sample }), ...(message.finish_id === undefined ? {} : { finish_id: message.finish_id }), ...(tasks === undefined ? {} : { background_tasks: tasks }), ...(message.background_wait ? { background_wait: true } : {}), ...(plan === undefined ? {} : { plan }), ...(context === undefined ? {} : { context }) };
+  return { ...pane, agent_status: message.agent_status, ...(time ? { core_status_time: time } : {}), ...(message.fap_working && { fap_working: true }), ...(sample === undefined ? {} : { copilot_processing: sample }), ...(message.finish_id === undefined ? {} : { finish_id: message.finish_id }), ...(tasks === undefined ? {} : { background_tasks: tasks }), ...(message.background_wait ? { background_wait: true } : {}), ...(message.turn_failed ? { turn_failed: true } : {}), ...(plan === undefined ? {} : { plan }), ...(context === undefined ? {} : { context }) };
 }
 
 function snapshotAfterStatus(snapshot: SessionSnapshot, message: Extract<ServerMessage, { type: "pane-status" }>): SessionSnapshot {

@@ -12,6 +12,21 @@ function sameAsking(seen: Asking, now: Asking): boolean {
   return seen.prompt === now.prompt && (seen.repeats === now.repeats || (now.cut && now.repeats < seen.repeats));
 }
 
+/** sudo's pwfeedback echoes a star for each key typed after the prompt: the prompt still asks while they grow */
+function withoutStars(lines: readonly string[]): string[] {
+  let tail = lines.length - 1;
+  while (tail >= 0 && !lines[tail]!.trim()) tail--;
+  return lines.map((text, row) => row === tail ? text.replace(/([:：]) ?\*+\s*$/, "$1 ") : text);
+}
+
+/** Whether `prompt` ends a line of `lines` and the program printed text on a line below it: it asks no more. */
+function printedPast(lines: readonly string[], prompt: string, columns: number): boolean {
+  for (let below = lines.length - 1; below > 0; below--) {
+    if (lines[below]!.trim() && secretPrompt(withoutStars(lines.slice(0, below)).join("\n"), columns) === prompt) return true;
+  }
+  return false;
+}
+
 /**
  * The masked prompt a terminal's screen shows now, if any (shared/secret-prompt.ts), read off its screen for
  * `pane`. `cursorKnown`: whether the screen's cursor is the program's (an attached pane). A mirrored pane's
@@ -24,14 +39,67 @@ function sameAsking(seen: Asking, now: Asking): boolean {
  * first seen after the answer. What was seen is one pane's: it is kept while that pane's screen is drawn again (a
  * reconnect, a phone that let the pane go while hidden), and dropped when the terminal shows another pane.
  * An unsettled redraw may reveal a prompt but may not dismiss one: a missing prompt or displaced cursor then
- * is not proof that typing is safe to keep in a draft.
+ * is not proof that typing is safe to keep in a draft. A `"reflow"` (herdr's own redraw for the pane's new size, which a
+ * program that does not redraw leaves as its last screen) dismisses one only with the program's text printed below it:
+ * herdr's redraw writes no text of its own.
  */
-export function createSecretScreen(term: Parameters<typeof screenRows>[0] & { readonly cols: number }, cursorKnown: () => boolean): { read: (pane: string, settled?: boolean) => string | null } {
+interface ReadTimers {
+  now(): number;
+  setTimeout(run: () => void, ms: number): unknown;
+  clearTimeout(timer: unknown): void;
+}
+const pageTimers: ReadTimers = {
+  now: () => performance.now(),
+  setTimeout: (run, ms) => setTimeout(run, ms),
+  clearTimeout: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+};
+
+/**
+ * Screen reads for a masked prompt, at most one every `gapMs`: a read asked for sooner waits out the gap, and only the
+ * last one asked for then runs. A herdr-core stream comes a chunk at a time, thousands in a flood, and a read passes over
+ * every row of the screen. `now` runs the read still waiting at once: whatever judges a key typed calls it first, so a
+ * key is never judged on an older screen than the one parsed.
+ */
+export function throttledReads(gapMs: number, timers: ReadTimers = pageTimers): { read: (read: () => void) => void; now: () => void; cancel: () => void } {
+  let readAt = -Infinity;
+  let waiting: (() => void) | null = null;
+  let timer: unknown = null;
+  const cancel = (): void => {
+    if (timer !== null) timers.clearTimeout(timer);
+    timer = null;
+    waiting = null;
+  };
+  const now = (): void => {
+    const read = waiting;
+    cancel();
+    if (read === null) return;
+    readAt = timers.now();
+    read();
+  };
+  return {
+    read(read: () => void): void {
+      waiting = read;
+      const wait = readAt + gapMs - timers.now();
+      if (wait <= 0) now();
+      else timer ??= timers.setTimeout(now, wait);
+    },
+    now,
+    cancel,
+  };
+}
+
+export function createSecretScreen(term: Parameters<typeof screenRows>[0] & { readonly cols: number }, cursorKnown: () => boolean): { read: (pane: string, settled?: boolean | "reflow") => string | null; idle: () => boolean } {
   let seen: Asking | null = null;
   let seenOn: string | null = null;
   let active: string | null = null;
   return {
-    read(pane: string, settled = true): string | null {
+    /**
+     * No prompt seen and none asking: what the next screens hold decides nothing that an earlier one of them could change,
+     * so its reads may be skipped (throttledReads). Once a prompt is seen, every screen is read: whether it was answered is
+     * told by the screens in between (the cursor leaving its line, a clear, a redraw).
+     */
+    idle: (): boolean => seen === null && active === null,
+    read(pane: string, settled: boolean | "reflow" = true): string | null {
       if (pane !== seenOn) { seen = null; active = null; seenOn = pane; }
       const lines: string[] = [];
       const starts: number[] = [];
@@ -46,17 +114,15 @@ export function createSecretScreen(term: Parameters<typeof screenRows>[0] & { re
         if (line?.isWrapped && lines.length) lines[lines.length - 1] += text;
         else { lines.push(text); starts.push(row); }
       }
-      // sudo's pwfeedback echoes a star for each key typed after the prompt: the prompt still asks while they grow
-      let tail = lines.length - 1;
-      while (tail >= 0 && !lines[tail]!.trim()) tail--;
-      const asked = tail < 0 ? lines : lines.map((text, row) => row === tail ? text.replace(/([:：]) ?\*+\s*$/, "$1 ") : text);
+      const asked = withoutStars(lines);
       const prompt = secretPrompt(asked.join("\n"), term.cols);
+      const dismisses = settled === true || (settled === "reflow" && active !== null && printedPast(asked, active, term.cols));
       if (!cursorKnown()) {
-        if (settled || prompt !== null) active = prompt;
+        if (dismisses || prompt !== null) active = prompt;
         return active;
       }
       if (prompt === null) {
-        if (settled) { seen = null; active = null; }
+        if (dismisses) { seen = null; active = null; }
         return active;
       }
       let last = asked.length - 1;
@@ -69,7 +135,7 @@ export function createSecretScreen(term: Parameters<typeof screenRows>[0] & { re
         seen = asking;
         active = prompt;
       } else if (seen === null || !sameAsking(seen, asking)) active = prompt;
-      else if (settled) active = null;
+      else if (settled === true) active = null;
       return active;
     },
   };

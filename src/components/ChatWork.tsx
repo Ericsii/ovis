@@ -1,14 +1,16 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDot, CircleSlash, type LucideProps } from "lucide-react";
 
 import { legacyEditText } from "../../shared/edit-output.ts";
 import { AnimatedHeight } from "./AnimatedHeight.tsx";
-import { Markdown, ReservedImage } from "./Markdown.tsx";
+import { Markdown, ReservedImage, type InlineImages } from "./Markdown.tsx";
 import { ChatRowMemoryContext, useChatRowToggle, useRowFocus } from "../lib/chatRowState.tsx";
 import { useWholeOutput as useScopedOutput } from "../lib/useWholeOutput.ts";
 import type { GalleryImage } from "../lib/imageViewer.ts";
-import { toolGalleryImage } from "../lib/chatImages.ts";
+import { imageMentionTokens, toolGalleryImage, userMessageImages } from "../lib/chatImages.ts";
+import { uploadedImagesChanged, uploadedImagesRevision } from "../lib/uploadedImages.ts";
+import { labelsUpload } from "../lib/imageLabels.ts";
 import { formatWorkDuration, todoGroups, visibleWorkParts, workFailed, workSummary, type TodoAttempt, type TodoGroup, type ToolPart as ToolPartType } from "../lib/workBlocks.ts";
 import { phaseRows, planRows, taskRows, todoRows, type ChecklistRow } from "../lib/checklist.ts";
 import { isTodoTool, parseTodoAnswer, todoCallSummary, todoSnapshot, type TodoItem, type TodoStatus } from "../lib/todos.ts";
@@ -94,21 +96,24 @@ function ToolFile({ path, suffix }: { path: string; suffix?: string }) {
 }
 
 function EditDiff({ before, after }: { before: string; after: string }) {
-  const lines = lineDiff(before, after);
+  const lines = useMemo(() => lineDiff(before, after), [before, after]);
   return <pre className="chat-diff">{lines.map((line, index) =>
     <span key={index} className={line.kind === "add" ? "chat-diff-add" : line.kind === "del" ? "chat-diff-del" : undefined}>{line.kind === "add" ? "+ " : line.kind === "del" ? "- " : "  "}{line.text}{"\n"}</span>)}</pre>;
 }
 
 function PatchView({ patch }: { patch: string }) {
-  const sections: Array<{ file: string | null; action: string; lines: string[] }> = [];
-  for (const line of patch.split("\n")) {
-    const file = /^\*\*\* (Update|Add|Delete) File: (.+)$/.exec(line);
-    if (file !== null) { sections.push({ file: file[2]!.trim(), action: file[1]!, lines: [] }); continue; }
-    if (/^\*\*\* (Begin|End) Patch/.test(line)) continue;
-    if (sections.length === 0) sections.push({ file: null, action: "", lines: [] });
-    sections.at(-1)!.lines.push(line);
-  }
-  for (const section of sections) while (section.lines.at(-1)?.trim() === "") section.lines.pop();
+  const sections = useMemo(() => {
+    const out: Array<{ file: string | null; action: string; lines: string[] }> = [];
+    for (const line of patch.split("\n")) {
+      const file = /^\*\*\* (Update|Add|Delete) File: (.+)$/.exec(line);
+      if (file !== null) { out.push({ file: file[2]!.trim(), action: file[1]!, lines: [] }); continue; }
+      if (/^\*\*\* (Begin|End) Patch/.test(line)) continue;
+      if (out.length === 0) out.push({ file: null, action: "", lines: [] });
+      out.at(-1)!.lines.push(line);
+    }
+    for (const section of out) while (section.lines.at(-1)?.trim() === "") section.lines.pop();
+    return out;
+  }, [patch]);
   const lineClass = (line: string): string | undefined =>
     line.startsWith("@@") || line.startsWith("*** Move to:") ? "chat-diff-head" : line.startsWith("+") ? "chat-diff-add" : line.startsWith("-") ? "chat-diff-del" : undefined;
   return <div className="chat-tool-io">{sections.map((section, index) => <div key={index}>
@@ -214,21 +219,42 @@ function useWholeOutput(ref: string | undefined): { text: string | null; state: 
   return saved === undefined ? result : { text: saved, state: "idle", load: result.load };
 }
 
-function ImageThumb({ image, onOpen }: { image: GalleryImage; onOpen: () => void }) {
+function ImageThumb({ image, number, onOpen }: { image: GalleryImage; number?: number; onOpen: () => void }) {
   const t = useT();
   // the focus is placed on the thumbnail before the viewer opens, so the viewer's focus trap
   // records it as the opener and gives the focus back here on close (Safari does not focus a
   // clicked button on its own)
   return <button type="button" className="chat-user-image" title={t("Open image")} onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); onOpen(); }}>
     <ReservedImage src={image.src} alt={image.name} slot />
+    {number !== undefined && <span className="chat-user-image-number">{t("[Image #{n}]", { n: number })}</span>}
   </button>;
 }
 
-export function ImageGallery({ images, className }: { images: GalleryImage[]; className: string }) {
+/** `numbered`: each thumbnail carries the number its chip in the message's words shows (useUserImages). */
+export function ImageGallery({ images, className, numbered = false }: { images: GalleryImage[]; className: string; numbered?: boolean }) {
   const openViewer = useContext(ImageViewerContext);
   return <div className={className}>
-    {images.map((image, index) => <ImageThumb key={image.src} image={image} onOpen={() => openViewer(images, index)} />)}
+    {images.map((image, index) => <ImageThumb key={image.src} image={image} number={numbered ? index + 1 : undefined} onOpen={() => openViewer(images, index)} />)}
   </div>;
+}
+
+/**
+ * A user message's images, attachments first, and the chips its words draw for the ones they name, each
+ * opening its image as its thumbnail does: the sent turn and the waiting row before it read them alike.
+ */
+export function useUserImages(paneId: string, parts: readonly ConversationPart[], text: string): { images: GalleryImage[]; inline: InlineImages | null; words: boolean } {
+  const t = useT();
+  const machineId = useMachineId();
+  const openViewer = useContext(ImageViewerContext);
+  // an upload's own copy that is let go is revoked: the turn draws the server's copy from then on
+  const uploads = useSyncExternalStore(uploadedImagesChanged, uploadedImagesRevision, uploadedImagesRevision);
+  return useMemo(() => {
+    const { images, mentions, words } = userMessageImages(machineId, paneId, parts, text, t);
+    // only an upload, which the box showed as its label, becomes a chip: a path the user typed stays as typed
+    const chips = mentions.filter((mention) => labelsUpload(machineId, mention.path));
+    const tokens = imageMentionTokens(text, chips);
+    return { images, words: words || chips.length < mentions.length, inline: tokens === null ? null : { ...tokens, text, open: (mention) => openViewer(images, mention.n - 1) } };
+  }, [machineId, paneId, parts, text, t, openViewer, uploads]);
 }
 
 /** Images a tool returned (pi reads a picture into the result), shown whole in the opened row. */
@@ -459,7 +485,7 @@ export function turnWork(parts: ConversationPart[], rowKey: string): TurnWork {
   };
 }
 
-function useElapsed(startTs: string | null): string | null {
+function ElapsedBadge({ startTs }: { startTs: string | null }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (startTs === null) return;
@@ -467,13 +493,13 @@ function useElapsed(startTs: string | null): string | null {
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [startTs]);
-  return startTs === null ? null : formatWorkDuration(startTs, new Date(now).toISOString());
+  const elapsed = startTs === null ? null : formatWorkDuration(startTs, new Date(now).toISOString());
+  return elapsed !== null ? <span className="work-block-elapsed">· {elapsed}</span> : null;
 }
 
 export function WorkBlockView({ paneId, parts, work, memoryKey, duration, startedAt = null, live, waiting, defaultOpen, showThinking, expandThinking, pendingHead }: { paneId: string; parts: ConversationPart[]; work: TurnWork; memoryKey: string; duration: string | null; startedAt?: string | null; live: boolean; waiting: boolean; defaultOpen: boolean; showThinking: boolean; expandThinking: boolean; pendingHead: boolean }) {
   const t = useT();
   const [chosenOpen, setOpen] = useChatRowToggle(memoryKey, null);
-  const elapsed = useElapsed(live && !waiting ? startedAt : null);
   const open = chosenOpen ?? defaultOpen;
   // reading or working inside the block is a choice to keep it: the fold at the end of the turn
   // must not take the rows from under the reader's focus or close the row they opened
@@ -491,7 +517,7 @@ export function WorkBlockView({ paneId, parts, work, memoryKey, duration, starte
       <button type="button" className="work-block-head" aria-expanded={open} onClick={() => setOpen(!open)}>
         <span className="work-row-caret" aria-hidden="true">{open ? <ChevronDown /> : <ChevronRight />}</span>
         <span className="work-block-title">{title}</span>
-        {elapsed !== null && <span className="work-block-elapsed">· {elapsed}</span>}
+        <ElapsedBadge startTs={live && !waiting ? startedAt : null} />
         {summary.length > 0 && <span className="work-block-summary">· {summary}</span>}
         {/* its own span: the counts before it are cut on a narrow screen, a failure never is */}
         {failed > 0 && <span className="work-block-failed">· {t("{n} failed", { n: failed })}</span>}

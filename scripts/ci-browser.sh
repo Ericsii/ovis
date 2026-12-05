@@ -109,6 +109,7 @@ run_script scripts/agents-sign-in-demo-regression.ts
 run_script scripts/agent-built-in-browser-tool-demo-regression.ts
 run_script scripts/server-browser-cards-demo-regression.ts
 run_script scripts/server-browser-download-demo-regression.ts
+run_script scripts/browser-attach-regression.ts
 run_script scripts/setup-dialog-demo-regression.ts
 run_script scripts/setup-row-demo-regression.ts
 run_script scripts/interface-font-demo-regression.ts
@@ -129,6 +130,7 @@ run_script scripts/relay-qa-teardown-regression.ts
 run_script scripts/relay-device-indexeddb-regression.ts
 run_script scripts/install-hint-demo-regression.ts
 run_script scripts/device-security-demo-regression.ts
+run_script scripts/account-device-list-regression.ts
 run_script scripts/cliproxy-settings-regression.ts
 run_script scripts/usage-account-management-regression.ts
 run_script scripts/pane-input-focus-demo-regression.ts
@@ -217,9 +219,6 @@ run_script scripts/command-outcome-demo-regression.ts
 run_script scripts/chat-outcome-note-browser-qa.ts
 run_script scripts/prompt-card-lifetime-browser-qa.ts
 run_script scripts/sidebar-activity-demo-regression.ts
-run_script scripts/inbox-mode-demo-regression.ts
-run_script scripts/inbox-mode-panes-demo-regression.ts
-run_script scripts/inbox-mode-rail-demo-regression.ts
 run_script scripts/sheet-outside-tap-demo-regression.ts
 run_script scripts/sidebar-filter-demo-regression.ts
 run_script scripts/sidebar-declutter-demo-regression.ts

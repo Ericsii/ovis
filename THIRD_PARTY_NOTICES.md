@@ -107,17 +107,6 @@ graceful-fs and semver (ISC), and sax (Blue Oak Model License 1.0.0). Their lice
 their copyright notices, ship in the app as `out/THIRD_PARTY_LICENSES.txt`, which
 `app/electron/scripts/build.ts` writes from the packages the bundle took in.
 
-## hc-tui
-
-The terminal client (`crates/ovis-tui`) builds on [hc-tui](https://github.com/followcat/hc-tui) at
-revision `a37bddb98627c51838939c92e4a574fde8482974` (v0.1.6), under Apache-2.0, Copyright 2026
-followcat. Its sources are not in this repository: `crates/ovis-tui/prepare.sh` fetches that
-revision, and `crates/ovis-tui/patches/` holds our changes to it, which quote lines of its files.
-Its `NOTICE` names material it derives from herdr, herdr-app and herdr-core (Apache-2.0) and
-Ghostty's libghostty-vt (MIT, Mitchell Hashimoto and contributors), which it links. The Apache-2.0
-text below applies. A build of `ovis-tui` that is distributed ships hc-tui's `LICENSE` and
-`NOTICE` beside it, as `crates/ovis-tui/README.md` says.
-
 ## oh-my-pi figure tokens
 
 `src/lib/svgFigure.ts` adapts the figure token vocabulary and the token and root-tag resolution of
@@ -294,6 +283,34 @@ Copyright (c) 2026 T3 Tools Inc.
   `571c999606c5aee8f8041f1995a8fbad701832d6`: the model picker's parts and their measures (the
   search row, a model's row, the reasoning column and its head, the two widths), drawn in this
   app's own components and tokens
+
+## fzstd
+
+The app decodes compressed terminal output with [fzstd](https://github.com/101arrowz/fzstd) 0.1.1:
+
+```
+MIT License
+
+Copyright (c) 2020 Arjun Barrett
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## TanStack Highlight
 

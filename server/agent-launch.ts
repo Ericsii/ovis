@@ -15,7 +15,8 @@ import { BROWSER_CDP_ENV, BROWSER_PANE_ID, BUILT_IN_BROWSER_TOOL, TERMINAL_GRANT
 import { hcMachine } from "./herdr-core/runtime.ts";
 import { capabilities } from "./runtime/capabilities.ts";
 import { userHome } from "./user-home.ts";
-import { browserExtension, browserPaneDoor, forgetLocalRun, launchHarnessTool, markLocalAgentLaunch, npxFound } from "./agent-tools/launch.ts";
+import { beginPersonResume, browserExtension, browserPaneDoor, forgetLocalRun, launchHarnessTool, markLocalAgentLaunch, npxFound } from "./agent-tools/launch.ts";
+import { storedSessionOfLaunch, type ResumeLock } from "./session-resume.ts";
 
 export type AgentPayload = { kind?: unknown; name?: unknown; args?: unknown };
 
@@ -115,11 +116,12 @@ export function readAgentAliases(read: (kind: string) => Promise<string | null>)
 
 interface BuiltInBrowserHost {
   /**
-   * the file the desktop app writes its built-in browser's endpoint port in while that endpoint is open (OVIS_BROWSER_CDP,
-   * app/electron/src/browserCdp.ts), null outside the desktop app
+   * the file the endpoint agents' browsers are driven through writes its port in while it is open: the desktop app's
+   * built-in browser's (OVIS_BROWSER_CDP, app/electron/src/browserCdp.ts), or the server's own (server/browser-host/host.ts),
+   * which drives the person's own browser when they chose it; null where there is none
    */
-  door: string | null;
-  /** whether the shared Built-in browser setting is on */
+  door: () => string | null;
+  /** whether the shared Built-in browser setting is on, or the person chose their own browser for agents */
   enabled: () => boolean;
   /** where each launch's token goes (shared/browser-tools.ts BROWSER_TOKENS_DIR) */
   tokensDir: string;
@@ -151,9 +153,10 @@ function writeAnew(file: string, text: string): void {
 
 /** the built-in browser's endpoint while the app has it open, read from the file the app keeps it in */
 function doorUrl(host: BuiltInBrowserHost): string | null {
-  if (host.door === null) return null;
+  const door = host.door();
+  if (door === null) return null;
   try {
-    const port = (JSON.parse(readFileSync(host.door, "utf8")) as { port?: unknown }).port;
+    const port = (JSON.parse(readFileSync(door, "utf8")) as { port?: unknown }).port;
     return typeof port === "number" && Number.isInteger(port) && port > 0 && port < 65_536 ? `http://127.0.0.1:${port}` : null;
   } catch {
     return null;
@@ -402,7 +405,7 @@ async function waitForBrowserDoor(kind: string, paneId: string): Promise<void> {
   const tools = browserTools;
   if (tools === null) return;
   const host = tools.builtIn;
-  if (!host?.door || !isBrowserToolAgent(kind) || !BROWSER_PANE_ID.test(paneId) || hcMachine() !== null
+  if (!host || host.door() === null || !isBrowserToolAgent(kind) || !BROWSER_PANE_ID.test(paneId) || hcMachine() !== null
     || browserToolChoices(tools.read())[kind] !== BUILT_IN_BROWSER_TOOL) return;
   // Electron watches the preferences once a second. Let it catch up to a just-saved enable,
   // without holding the launch indefinitely when the desktop isn't running.
@@ -456,23 +459,28 @@ function configureBrowserTool(kind: string, args: string[] | undefined, { platfo
   return withBrowserToolArgs(args ?? [], door !== null ? mcpLaunchArgs(kind, [door], file) : browserToolArgs(kind, tool, platform, file, builtIn));
 }
 
-export async function agentLaunch(paneId: string, agent: AgentPayload, launched?: (pid: number) => void, locator?: ShellAgentLocator, options: { platform?: string; settingsDir?: string; home?: string } = {}): Promise<{ agent_started: true } | { agent_started: false; error: { code: string; message: string } }> {
+export async function agentLaunch(paneId: string, agent: AgentPayload, launched?: (pid: number) => void, locator?: ShellAgentLocator, options: { platform?: string; settingsDir?: string; home?: string; resumeLock?: ResumeLock } = {}): Promise<{ agent_started: true } | { agent_started: false; error: { code: string; message: string } }> {
   let program: string | undefined;
   let tool: ReturnType<typeof launchHarnessTool> = null;
+  let resumeLock: ResumeLock | undefined;
   const browserLaunch: { grant?: BrowserGrant } = {};
   try {
     const kind = agent.kind as string;
+    const plain = agent.args as string[] | undefined;
     const shell = isShellAgentKind(kind);
     const coreCmd = kind === "cmd" && capabilities().launcher;
     // another machine of the core: its path would be this PC's, and its start is never seen there (no pids)
     if (shell && hcMachine() !== null) return { agent_started: false, error: { code: "other_machine", message: `${kind} starts only on the PC that runs Ovis` } };
+    const session = storedSessionOfLaunch(kind, plain ?? []);
+    const resume = session && !options.resumeLock?.matches(kind, session) ? await beginPersonResume(kind, session, sessionSnapshot) : null;
+    if (resume && "error" in resume) return resume;
+    resumeLock = resume?.lock;
     const coreCmdProgram = !coreCmd ? null
       : locator === undefined ? shellAgentExecutable(kind, options.platform) : await locator.executable(kind);
     if (coreCmd && coreCmdProgram === null) return { agent_started: false, error: { code: "agent_start_failed", message: `${kind} is not on this server's PATH or its login shell's` } };
     // an agent another machine of the core starts could not reach this PC's hub
     // a Claude's status line is the one its project's settings set, above the user's (server/approvals/claude.ts)
     const paneCwd = (): Promise<string | null> => kind === "claude" ? paneGet(paneId).then((pane) => pane.cwd ?? null, () => null) : Promise.resolve(null);
-    const plain = agent.args as string[] | undefined;
     let args = plain;
     if (approvals !== null && approvals.hub.handles(kind) && hcMachine() === null) {
       const probe = await approvals.probe(kind);
@@ -573,5 +581,7 @@ export async function agentLaunch(paneId: string, agent: AgentPayload, launched?
       agent_started: false,
       error: requestFault(error, "agent_start_failed"),
     };
+  } finally {
+    resumeLock?.[Symbol.dispose]();
   }
 }

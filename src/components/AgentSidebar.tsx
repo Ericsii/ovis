@@ -17,8 +17,6 @@ import { loadFoldedAgentGroups, saveFoldedAgentGroups, splitNamedGroups } from "
 import { paneMuteKey } from "../lib/paneMutes.ts";
 import { agentContext, agentTabName, paneMark, titleOnlyNamesAgent } from "../lib/sidebarAgents.ts";
 import { agentName } from "../lib/runtimeMove.ts";
-import { folderName } from "../lib/paneName.ts";
-import { attachmentTabLabel, tabLabelKey } from "../lib/tabLabels.ts";
 import { customTabLabel } from "../lib/tabName.ts";
 import { useSettings } from "../lib/settings.ts";
 import { SHEET_QUERY } from "../lib/sheets.ts";
@@ -142,6 +140,8 @@ export interface AgentSidebarProps {
   tabActions?: Pick<AppActions, "openNewTab" | "renameTabOf" | "closeTabOf" | "moveTabToWorkspace">;
   /** a PC's layout offer: Rename tab only where its tab row renames (lib/machineContext.tsx) */
   appLayout?: (machineId: string) => LayoutOffer;
+  /** the sidebar's only list (the switch's Agents): no heading, never folded, its agents in state groups */
+  alone?: boolean;
 }
 
 function rowTitle({ pane, agent }: AgentRow["entry"]): string {
@@ -169,23 +169,6 @@ export function agentRowTitle(row: AgentRow, oneLine: boolean): { own: string; t
   const place = workspaceTabs(row).findIndex((candidate) => candidate.tab_id === tab?.tab_id) + 1 || tab?.number;
   const named = label || (tab ? customTabLabel(tab, place) : null) || title;
   return { own, title, replaced, drawn: worktree && named === workspace.label ? compactWorktreeName(named) : named };
-}
-
-/**
- * What an inbox row is about, drawn between its name and its last words: the tab's auto-title or rename
- * (herdr-auto-title writes "N · title"), else the first line Ovis learned for the tab, without the place
- * number. null when it only repeats the row's name, its folder or a bare command ("agy", "projects").
- */
-export function inboxRowTopic(row: AgentRow, autoLabels?: Readonly<Record<string, string>> | null): string | null {
-  const { pane, tab, workspace } = row.entry;
-  if (!tab) return null;
-  const place = workspaceTabs(row).findIndex((candidate) => candidate.tab_id === tab.tab_id) + 1 || tab.number;
-  const learned = autoLabels?.[tabLabelKey(row.machine.id, pane)];
-  const named = customTabLabel(tab, place) ?? (learned && !attachmentTabLabel(learned) ? learned : null);
-  const topic = named?.replace(/^\d+\s*·\s*/u, "").trim();
-  if (!topic || /^[a-z0-9._-]+$/.test(topic)) return null;
-  const plain = [agentRowTitle(row, false).title, workspace.label, pane.cwd ? folderName(pane.cwd) : ""].map((name) => name.toLowerCase());
-  return plain.includes(topic.toLowerCase()) ? null : topic;
 }
 
 function groupLabel(group: AgentGroup, t: (key: string) => string): string {
@@ -260,7 +243,7 @@ function initialFold(): boolean {
 /** `workspaces`: Move to workspace… turned the menu into its second level, the workspaces the tab can go to */
 interface PinMenu { key: string; anchor: HTMLElement; point?: { x: number; y: number }; previousFocus?: HTMLElement | null; workspaces?: boolean }
 
-export function AgentSidebar({ machines, selectedMachineId, selectedPaneId, stateWord, watching = false, foldRequest = null, listId: givenListId, onSelect, tabActions, appLayout }: AgentSidebarProps) {
+export function AgentSidebar({ machines, selectedMachineId, selectedPaneId, stateWord, watching = false, foldRequest = null, listId: givenListId, onSelect, tabActions, appLayout, alone = false }: AgentSidebarProps) {
   const t = useT();
   const [now, setNow] = useState(() => Date.now());
   const ownListId = useId();
@@ -277,7 +260,9 @@ export function AgentSidebar({ machines, selectedMachineId, selectedPaneId, stat
   const activity = useSidebarActivity();
   // Settings → Agents order: herdr's order, or Activity across PCs using the hub's change times;
   // the pinned rows stand first, in the order they were pinned (lib/agentRoster.ts)
-  const byActivity = settings.agentOrder === "activity" && !settings.agentGroups;
+  // Settings → Agents order's By state, or the list alone (the switch's Agents)
+  const stateGroups = settings.agentGroups || alone;
+  const byActivity = settings.agentOrder === "activity" && !stateGroups;
   const roster = useMemo(() => agentRoster(machines, { byActivity, seqs: activity.seqs, pinned }), [machines, byActivity, activity, pinned]);
   const allRows = useMemo(() => [...roster.pinned, ...roster.rest], [roster]);
   const { filter } = useSidebarFilter();
@@ -296,10 +281,15 @@ export function AgentSidebar({ machines, selectedMachineId, selectedPaneId, stat
     seqs: activity.seqs,
   }), [settings.agentGroupSort, settings.sidebarRows, rowStatus, activity]);
   const groupNames = settings.agentNamedGroups ? settings.agentGroupNames : [];
-  const named = useMemo(() => groupNames.length === 0 ? null : splitNamedGroups(parts.people, settings.agentGroupOf, groupNames, allRows)
-    .map(({ name, rows: groupRows }) => ({ name, rows: settings.agentGroups ? byState(groupRows).flatMap((group) => group.rows) : groupRows })),
-  [groupNames, settings.agentGroupOf, settings.agentGroups, parts, allRows, byState]);
-  const groups = useMemo(() => !settings.agentGroups || named !== null ? null : byState(parts.people), [settings.agentGroups, named, parts, byState]);
+  const named = useMemo(() => {
+    if (groupNames.length === 0) return null;
+    const split = splitNamedGroups(parts.people, settings.agentGroupOf, groupNames, allRows)
+      .map(({ name, rows: groupRows }) => ({ name, rows: stateGroups ? byState(groupRows).flatMap((group) => group.rows) : groupRows }));
+    // the list alone (the switch's Agents) with no agent in a named group: its state groups stand, rather than one list with
+    // no heading at all; By state keeps that one list as before
+    return alone && split.every((group) => group.name === null) ? null : split;
+  }, [groupNames, settings.agentGroupOf, stateGroups, alone, parts, allRows, byState]);
+  const groups = useMemo(() => !stateGroups || named !== null ? null : byState(parts.people), [stateGroups, named, parts, byState]);
   const compact = settings.sidebarRows === "one";
   const restingFold = compact && settings.agentOrder === "waiting";
   const [restingOpen, setRestingOpen] = useState(() => { try { return window.localStorage.getItem(RESTING_OPEN_KEY) === "1"; } catch { return false; } });
@@ -344,14 +334,15 @@ export function AgentSidebar({ machines, selectedMachineId, selectedPaneId, stat
     setBackgroundFilterFold(null);
     setRestingFilterOpen(null);
   }, [filter.active]);
-  const folded = filter.active ? filterFold ?? (collapsed && rows.length === 0) : collapsed;
+  const folded = alone ? false : filter.active ? filterFold ?? (collapsed && rows.length === 0) : collapsed;
   const backgroundFolded = filter.active ? backgroundFilterFold ?? false : backgroundCollapsed;
   const restingShown = filter.active ? restingFilterOpen ?? true : restingOpen;
   const readerKey = [filter.query, restingShown, selectedMachineId, selectedPaneId, ...pinned].join("\n");
   const held = useRef<{ readerKey: string; order: readonly string[]; active: ReadonlySet<string> } | null>(null);
   const holding = (pointerIn || focusIn || touchHeld) && held.current?.readerKey === readerKey;
   const rowKey = (row: AgentRow) => sidebarPinKey(row.machine.id, row.entry.pane.pane_id);
-  const busy = (row: AgentRow) => { const status = rowStatus(row); return status === "blocked" || status === "working" || status === "waiting"; };
+  // a finish nobody read yet stands with them: the row is what says it, and reading it is what folds it
+  const busy = (row: AgentRow) => { const status = rowStatus(row); return status === "blocked" || status === "working" || status === "waiting" || status === "done" || status === "failed"; };
   useEffect(() => {
     if (holding) return;
     // what stands above the resting line is held by family: a helper leaving or ending keeps its agent in place
@@ -705,7 +696,7 @@ export function AgentSidebar({ machines, selectedMachineId, selectedPaneId, stat
     })];
   };
   return <section ref={sectionRef} onPointerEnter={() => setPointerIn(true)} onPointerLeave={() => setPointerIn(false)} onTouchEnd={holdAfterTouch} onTouchCancel={holdAfterTouch} onFocus={(event) => { setFocusIn(true); heldFocus.current = event.target; }} onBlur={(event) => { forgetFocus(event.target); if (!(typeof Node === "function" && event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setFocusIn(false); }} className={`agents-sidebar${folded ? " is-collapsed" : ""}${rows.length === 0 ? " is-empty" : ""}${oneLine ? " is-one-line is-compact" : ""}`} aria-label={t("Agents")}>
-    <button type="button" className="agent-section-toggle sidebar-section-label" aria-expanded={!folded} aria-controls={listId} onClick={() => {
+    {!alone && <button type="button" className="agent-section-toggle sidebar-section-label" aria-expanded={!folded} aria-controls={listId} onClick={() => {
       if (filter.active) { setFilterFold(!folded); return; }
       setCollapsed(!collapsed);
       try { window.localStorage.setItem(FOLD_KEY, collapsed ? "0" : "1"); } catch {}
@@ -713,7 +704,7 @@ export function AgentSidebar({ machines, selectedMachineId, selectedPaneId, stat
       {folded ? <ChevronRight className="agent-section-caret" aria-hidden="true" /> : <ChevronDown className="agent-section-caret" aria-hidden="true" />}
       <span>{t("Agents")}</span>
       {allRows.length > 0 && !compact && <span className="agent-section-count">{allRows.length}</span>}
-    </button>
+    </button>}
     <div ref={listRef} className="agent-list-contents" id={listId} hidden={folded}>
       <p className={shownEmpty === null ? "visually-hidden" : "agent-empty"} role="status">{shownEmpty}</p>
       {rows.length > 0 && <>

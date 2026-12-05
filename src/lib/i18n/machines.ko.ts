@@ -5,7 +5,8 @@
  * Register and fixed terms follow ../i18n.ko.ts; a key another feature also uses goes there.
  */
 export const MACHINES_KO: Record<string, string> = {
-  "Inbox": "인박스",
+  "1 agent": "에이전트 1개",
+  "{n} agents": "에이전트 {n}개",
   "1 PC off": "꺼진 PC 1대",
   "{count} PCs off": "꺼진 PC {count}대",
   "{where} refused the SSH connection: the PC may be off, or nothing answers on that port.": "{where}이(가) SSH 연결을 거부했습니다. PC가 꺼져 있거나 그 포트에서 응답하는 것이 없을 수 있습니다.",
@@ -110,6 +111,8 @@ export const MACHINES_KO: Record<string, string> = {
   "Clear filter": "필터 지우기",
   "Close filter": "필터 닫기",
   "No workspaces or agents match": "일치하는 워크스페이스나 에이전트가 없습니다",
+  "No agents match": "일치하는 에이전트가 없습니다",
+  "No agents match on the PCs that answered": "응답한 PC에는 일치하는 에이전트가 없습니다",
   "No workspaces or agents match on the PCs that answered": "응답한 PC에는 일치하는 워크스페이스나 에이전트가 없습니다",
   "Try other words, or clear the filter.": "다른 단어로 찾거나 필터를 지우세요.",
   "Updating this PC's Ovis": "이 PC의 Ovis 업데이트 중",
@@ -172,4 +175,6 @@ export const MACHINES_KO: Record<string, string> = {
   "Running the official installer…": "공식 설치 프로그램을 실행하는 중…",
   "Starting Ovis there…": "그 PC에서 Ovis를 시작하는 중…",
   "Connecting to that PC's Ovis…": "그 PC의 Ovis에 연결하는 중…",
+  "Workspaces|sidebar lists": "워크스페이스",
+  "Sidebar lists": "사이드바 목록",
 };

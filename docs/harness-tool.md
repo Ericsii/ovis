@@ -40,6 +40,10 @@ and before every delegated prompt or parent answer. A widened start stops with `
 refused rather than resetting the mode behind the person's back. A child can call another
 permitted harness under the same rules if depth allows.
 
+You can also [attach an ACP v1 agent by spec file](fap.md#attached-agents). It uses the same keeper
+and human approval cards. Only `read-only` is offered: Ovis does not grant a wider mode on the
+agent's behalf, and it cannot force an ACP agent to ask before acting.
+
 Claude's adapter still uses `--hide-claude-auth`, which requires a supported provider such as an
 API key or Console sign-in rather than Claude Free, Pro, Max or Team. Copilot did not start the
 stdio MCP server in the recorded run; the `ovis agent` shell command remains available there.
@@ -48,10 +52,11 @@ A task that begins with `/` is refused (`bad_request`): a harness may read it as
 commands, and Copilot's `/allow-all` turns every card off without changing its reported mode.
 
 Settings → Agents → **Let agents call other agents** defaults to `start` on this PC's herdr-core
-(not on Windows). The default policy includes every harness with an ACP launch: Claude Code, Codex,
-Copilot, OpenCode, agy, GJC, Gemini CLI, Kiro, Kimi Code and Qwen Code; Prime Agent, which never asks, is offered but
-not selected. This does not install adapters or bypass launch checks.
-**Agents they may call** shows installed agents with an ACP launch; deselect any you do not want
+(not on Windows). The default policy includes every harness some wire can open for an agent: one with an ACP
+launch, or one whose terminal Ovis can open with its mode held (OmO and omp have only that). A harness that never
+asks is offered but not selected: Prime Agent. The rule is `HARNESS_TOOL_DEFAULT` in `shared/harness-tool.ts`. This
+does not install adapters or bypass launch checks.
+**Agents they may call** shows the installed agents some wire can open for an agent; deselect any you do not want
 called. Appearing in the list does not guarantee a start. Existing saved policies, including
 `view` and `off`, do not change. A driving device can set the policy with `PUT /api/preferences`,
 for example:
